@@ -77,7 +77,7 @@ def raw_arp(
 
 def make_tracker(clock: FakeClock | None = None):
     bus = FakePacketBus()
-    tracker = MACAddressTracker(bus, clock=clock or FakeClock())
+    tracker = MACAddressTracker(bus)
     return bus, tracker
 
 
@@ -112,7 +112,23 @@ def test_repeated_same_new_ip_does_not_refire():
     assert calls == [IP_B]
 
 
-def test_change_within_250ms_of_last_callback_is_deferred_until_next_announcement():
+def test_distinct_move_inside_former_window_fires_immediately():
+    clock = FakeClock()
+    bus, tracker = make_tracker(clock)
+    host = make_host()
+    calls = []
+    tracker.start()
+    tracker.add_host(host, lambda h, old, new: calls.append((old, new)))
+
+    bus.emit(arp_frame(sender_ip=IP_B))
+    clock.now += 0.1
+    bus.emit(arp_frame(sender_ip=IP_C))  # distinct IP: must fire, not be dropped
+
+    assert calls == [(IP_A, IP_B), (IP_B, IP_C)]
+    assert tracker.current_ip(host) == IP_C
+
+
+def test_move_at_exact_boundary_fires():
     clock = FakeClock()
     bus, tracker = make_tracker(clock)
     calls = []
@@ -120,12 +136,27 @@ def test_change_within_250ms_of_last_callback_is_deferred_until_next_announcemen
     tracker.add_host(make_host(), lambda h, old, new: calls.append((old, new)))
 
     bus.emit(arp_frame(sender_ip=IP_B))
-    clock.now += 0.1
-    bus.emit(arp_frame(sender_ip=IP_C))  # inside debounce window: suppressed
-    assert calls == [(IP_A, IP_B)]
+    clock.now += 0.25
+    bus.emit(arp_frame(sender_ip=IP_C))
 
-    clock.now += 0.3
-    bus.emit(arp_frame(sender_ip=IP_C))  # next announcement after window: applied
+    assert calls == [(IP_A, IP_B), (IP_B, IP_C)]
+
+
+def test_moved_then_silent_host_reports_latest_ip():
+    clock = FakeClock()
+    bus, tracker = make_tracker(clock)
+    host = make_host()
+    calls = []
+    tracker.start()
+    tracker.add_host(host, lambda h, old, new: calls.append((old, new)))
+
+    bus.emit(arp_frame(sender_ip=IP_B))
+    clock.now += 0.05
+    bus.emit(arp_frame(sender_ip=IP_C))
+    clock.now += 60.0  # host goes silent on IP C
+
+    assert tracker.current_ip(host) == IP_C  # not stuck on B
+    bus.emit(arp_frame(sender_ip=IP_C))  # repeat of latest IP: no-op
     assert calls == [(IP_A, IP_B), (IP_B, IP_C)]
 
 

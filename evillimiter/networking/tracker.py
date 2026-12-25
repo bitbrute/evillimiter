@@ -14,7 +14,6 @@ from __future__ import annotations
 import ipaddress
 import logging
 import threading
-import time
 from typing import Callable, Optional
 
 from evillimiter.networking.host import Host
@@ -22,7 +21,6 @@ from evillimiter.networking.packet_bus import PacketFrame, PacketKind, Subscript
 
 logger = logging.getLogger(__name__)
 
-DEBOUNCE_SECONDS = 0.25
 _ARP_OP_REQUEST = 1
 _ARP_OP_REPLY = 2
 _ZERO_IPV4 = ipaddress.IPv4Address("0.0.0.0")
@@ -42,20 +40,12 @@ def _mac_key(mac: str) -> Optional[bytes]:
 class MACAddressTracker:
     """Track host MACs on ARP traffic and report IPv4 moves.
 
-    ``callback(host, old_ip, new_ip)`` fires once per accepted move. Repeated
-    announcements of the current IP are ignored. A move arriving within
-    ``DEBOUNCE_SECONDS`` of the last callback for that host is suppressed and
-    is not recorded, so the next announcement after the window applies it.
+    ``callback(host, old_ip, new_ip)`` fires immediately for every distinct
+    IP move. An announcement equal to the tracked IP is a no-op.
     """
 
-    def __init__(
-        self,
-        bus,
-        *,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
+    def __init__(self, bus) -> None:
         self._bus = bus
-        self._clock = clock
         self._lock = threading.Lock()
         self._records: dict[bytes, dict] = {}
         self._subscription: Optional[Subscription] = None
@@ -86,7 +76,6 @@ class MACAddressTracker:
                 "host": host,
                 "current_ip": host.ip,
                 "callback": callback,
-                "last_fired": None,
             }
 
     def remove_host(self, host: Host) -> None:
@@ -95,6 +84,15 @@ class MACAddressTracker:
             return
         with self._lock:
             self._records.pop(key, None)
+
+    def current_ip(self, host: Host) -> Optional[str]:
+        """Latest IP this tracker has accepted for ``host`` (None if untracked)."""
+        key = _mac_key(host.mac)
+        if key is None:
+            return None
+        with self._lock:
+            record = self._records.get(key)
+            return None if record is None else record["current_ip"]
 
     def _on_frame(self, frame: PacketFrame) -> None:
         arp = frame.arp
@@ -113,7 +111,6 @@ class MACAddressTracker:
             return
         new_ip_text = str(new_ip)
 
-        now = self._clock()
         with self._lock:
             record = self._records.get(key)
             if record is None:
@@ -121,11 +118,7 @@ class MACAddressTracker:
             old_ip = record["current_ip"]
             if new_ip_text == old_ip:
                 return
-            last = record["last_fired"]
-            if last is not None and now - last < DEBOUNCE_SECONDS:
-                return
             record["current_ip"] = new_ip_text
-            record["last_fired"] = now
             host = record["host"]
             callback = record["callback"]
 
@@ -136,49 +129,14 @@ class MACAddressTracker:
 
 
 class MACTrackingCallback:
-    """Deprecated: kept only so the menu still imports until Task 21 rewrites it.
+    """Deprecated pass-through kept only so the menu imports until Task 21.
 
-    Do not use in new code. The controller owns reconciliation.
+    Logs the move and does nothing else. It does not mutate Host (``Host.ip``
+    is read-only). Reconciliation belongs to the HostController.
     """
 
-    def __init__(
-        self,
-        arp_spoofer,
-        limiter,
-        bandwidth_monitor,
-        host_watcher,
-        packet_injector_starter,
-        packet_injector_stopper,
-    ) -> None:
-        self.arp_spoofer = arp_spoofer
-        self.limiter = limiter
-        self.bandwidth_monitor = bandwidth_monitor
-        self.host_watcher = host_watcher
-        self.packet_injector_starter = packet_injector_starter
-        self.packet_injector_stopper = packet_injector_stopper
-        self._lock = threading.Lock()
+    def __init__(self, *_args, **_kwargs) -> None:
+        pass
 
     def on_ip_change(self, host, old_ip, new_ip):
-        with self._lock:
-            try:
-                logger.warning(
-                    "[*] MAC {} moved from {} to {}. Adjusting block...".format(
-                        host.mac, old_ip, new_ip
-                    )
-                )
-                try:
-                    self.packet_injector_stopper(host)
-                except Exception:
-                    pass
-                host.ip = new_ip
-                try:
-                    self.bandwidth_monitor.update_host_ip(host, old_ip, new_ip)
-                except Exception:
-                    pass
-                try:
-                    self.packet_injector_starter(host)
-                except Exception:
-                    pass
-                logger.info("[*] Block continued on new IP: {}".format(new_ip))
-            except Exception as e:
-                logger.error("[!] Error handling IP change: {}".format(str(e)))
+        logger.warning("[*] MAC %s moved from %s to %s", host.mac, old_ip, new_ip)
