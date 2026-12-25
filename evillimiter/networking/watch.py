@@ -1,107 +1,125 @@
-import time
+"""Passive DNS watch and targeted re-probing for watched hosts.
+
+The watcher never sweeps a subnet. It observes DNS queries from watched hosts
+on the shared ``PacketBus``, reacts to registry address changes, and probes
+only individual hosts that are watched, STALE or GHOST, with per-host backoff.
+"""
+
+from __future__ import annotations
+
+import logging
 import threading
-from typing import Optional, Dict
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Callable, Optional
 
-from scapy.all import sniff, Ether, IP, UDP, DNS, DNSQR  # pylint: disable=no-name-in-module
+from evillimiter.networking.host import HostState, HostUpdateKind, normalize_mac
+from evillimiter.networking.packet_bus import PacketKind
+
+logger = logging.getLogger(__name__)
+
+_PROBE_TICK_INTERVAL = 1.0
 
 
-class HostWatcher(object):
-    def __init__(self, host_scanner, reconnection_callback, bandwidth_monitor=None):
-        self._scanner = host_scanner
-        self._reconnection_callback = reconnection_callback
-        self._bandwidth_monitor = bandwidth_monitor
-        self._hosts = {}
-        self._host_ips = {}
-        self._hosts_lock = threading.Lock()
+@dataclass(frozen=True)
+class WatchLogEntry:
+    timestamp: float
+    host_mac: str
+    domain: str
+    activity: str
+    source_ip: Optional[str] = None
 
-        self._interval = 45  # scan interval in s
-        self._iprange = None  # custom ip range to be watched
-        self._settings_lock = threading.Lock()
 
-        self._log_list = []
-        self._log_list_lock = threading.Lock()
+class HostWatcher:
+    def __init__(
+        self,
+        bus,
+        registry,
+        scanner,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        log_limit: int = 100,
+        probe_backoff: tuple[float, ...] = (5.0, 10.0, 30.0),
+        on_reconnect: Optional[Callable[[object, str, str], None]] = None,
+    ) -> None:
+        if isinstance(log_limit, bool) or not isinstance(log_limit, int) or log_limit < 1:
+            raise ValueError("log_limit must be a positive integer")
+        if not probe_backoff or any(step <= 0 for step in probe_backoff):
+            raise ValueError("probe_backoff must contain positive delays")
+        self._bus = bus
+        self._registry = registry
+        self._scanner = scanner
+        self._clock = clock
+        self._backoff = tuple(float(step) for step in probe_backoff)
+        self._on_reconnect = on_reconnect
 
-        self._running = False
-        self._thread = None
-        self._dns_thread = None
-        self._stop_event = threading.Event()
-        self._dns_stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._watched: dict[str, object] = {}
+        self._log: deque[WatchLogEntry] = deque(maxlen=log_limit)
+        # mac -> [next_due, consecutive_failures]
+        self._probe_state: dict[str, list[float]] = {}
+        self._probe_thread: Optional[threading.Thread] = None
 
-    @property
-    def interval(self):
-        with self._settings_lock:
-            return self._interval
+        self._started = False
+        self._frame_sub = None
+        self._timer_sub = None
+        self._listener_sub = None
 
-    @interval.setter
-    def interval(self, value):
-        with self._settings_lock:
-            self._interval = value
+    # -- watch set ---------------------------------------------------------
 
-    @property
-    def iprange(self):
-        with self._settings_lock:
-            return self._iprange
-
-    @iprange.setter
-    def iprange(self, value):
-        with self._settings_lock:
-            self._iprange = value
-
-    @property
-    def hosts(self):
-        with self._hosts_lock:
-            return set(self._hosts.values())
-
-    @property
-    def log_list(self):
-        with self._log_list_lock:
-            return self._log_list.copy()
-
-    def add(self, host):
-        with self._hosts_lock:
-            self._hosts[host.mac] = host
-            self._host_ips[host.mac] = host.ip
-
+    def add(self, host) -> None:
+        with self._lock:
+            self._watched[host.mac] = host
         host.watched = True
 
-    def remove(self, host):
-        with self._hosts_lock:
-            self._hosts.pop(host.mac, None)
-            self._host_ips.pop(host.mac, None)
-
+    def remove(self, host) -> None:
+        with self._lock:
+            self._watched.pop(host.mac, None)
+            self._probe_state.pop(host.mac, None)
         host.watched = False
 
-    def record_reconnection(self, host, old_ip, new_ip):
-        with self._hosts_lock:
-            self._host_ips[host.mac] = new_ip
+    # -- log ---------------------------------------------------------------
 
-        try:
-            host.mark_active()
-            host.update_watch_context(source_ip=new_ip)
-        except Exception:
-            pass
+    def log_snapshot(self) -> tuple[WatchLogEntry, ...]:
+        with self._lock:
+            return tuple(self._log)
 
-        with self._log_list_lock:
-            self._log_list.append(
-                {
-                    "host": host,
-                    "old_ip": old_ip,
-                    "new_ip": new_ip,
-                    "time": time.strftime("%Y-%m-%d %H:%M %p"),
-                }
-            )
+    @property
+    def log_list(self) -> list[WatchLogEntry]:
+        return list(self.log_snapshot())
 
-    def _format_bytes(self, byte_count: int) -> str:
-        """Render bytes using the same human scale users expect in the dashboard."""
-        if byte_count < 1024:
-            return f"{byte_count}B"
-        if byte_count < 1024 ** 2:
-            return f"{byte_count // 1024}KB"
-        if byte_count < 1024 ** 3:
-            return f"{byte_count // (1024 ** 2)}MB"
-        return f"{byte_count // (1024 ** 3)}GB"
+    def _append(self, entry: WatchLogEntry) -> None:
+        with self._lock:
+            self._log.append(entry)
 
-    def _classify_domain_activity(self, domain: str) -> str:
+    # -- lifecycle ---------------------------------------------------------
+
+    def start(self) -> None:
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+        self._frame_sub = self._bus.subscribe(PacketKind.DNS, self._on_dns)
+        self._timer_sub = self._bus.add_timer(_PROBE_TICK_INTERVAL, self._probe_tick)
+        self._listener_sub = self._registry.add_listener(self._on_registry_update)
+
+    def stop(self) -> None:
+        with self._lock:
+            if not self._started:
+                return
+            self._started = False
+            subs = (self._frame_sub, self._timer_sub, self._listener_sub)
+            self._frame_sub = self._timer_sub = self._listener_sub = None
+            self._probe_state.clear()
+        for sub in subs:
+            if sub is not None:
+                sub.cancel()
+
+    # -- DNS -----------------------------------------------------------------
+
+    @staticmethod
+    def _classify_domain_activity(domain: str) -> str:
         """Map common domains into a friendly activity label."""
         domain = (domain or "").lower()
         streaming = ("googlevideo.com", "youtube.com", "netflix.com", "twitch.tv", "spotify.com", "primevideo.com")
@@ -116,188 +134,137 @@ class HostWatcher(object):
             return "Chat"
         return "Browsing"
 
-    def _get_bandwidth_snapshot(self, host) -> str:
-        """Fetch a live bandwidth snapshot for a host."""
+    def _watched_for_frame(self, frame):
+        with self._lock:
+            hosts = list(self._watched.values())
         try:
-            if not self._bandwidth_monitor:
-                return host.watch_bandwidth or "0B"
+            src_mac = normalize_mac(frame.ethernet.src_mac)
+        except (TypeError, ValueError):
+            src_mac = None
+        src_ip = frame.ipv4.src_ip if frame.ipv4 is not None else None
+        for host in hosts:
+            if src_mac is not None and host.mac == src_mac:
+                return host, src_ip
+        if src_ip is not None:
+            for host in hosts:
+                if any(addr.address == src_ip for addr in host.ipv4_addresses):
+                    return host, src_ip
+        return None, None
 
-            stats = self._bandwidth_monitor.get(host)
-            if not stats:
-                return host.watch_bandwidth or "0B"
-
-            total_bytes = int(stats.upload_total_size) + int(stats.download_total_size)
-            return self._format_bytes(total_bytes)
-        except Exception:
-            return host.watch_bandwidth or "0B"
-
-    def _update_host_watch_context(self, host, domain: str, source_ip: Optional[str] = None) -> None:
-        """Persist live DNS + bandwidth context on the host object."""
-        bandwidth = self._get_bandwidth_snapshot(host)
-        activity = self._classify_domain_activity(domain)
-
-        try:
-            host.update_watch_context(
-                domain=domain,
-                bandwidth=bandwidth,
-                activity=activity,
-                protocol="DNS",
-                source_ip=source_ip,
-            )
-        except Exception:
-            pass
-
-        with self._log_list_lock:
-            self._log_list.append(
-                {
-                    "host": host,
-                    "domain": domain,
-                    "activity": activity,
-                    "bandwidth": bandwidth,
-                    "time": time.strftime("%Y-%m-%d %H:%M %p"),
-                }
-            )
-
-    def _resolve_watch_host(self, packet, mac_lookup: Dict[str, object], ip_lookup: Dict[str, object]):
-        """Find the watched host that generated the packet."""
-        src_mac = None
-        src_ip = None
-
-        if packet.haslayer(Ether):
-            src_mac = packet[Ether].src.lower()
-        if packet.haslayer(IP):
-            src_ip = packet[IP].src
-
-        host = None
-        if src_mac:
-            host = mac_lookup.get(src_mac)
-        if host is None and src_ip:
-            host = ip_lookup.get(src_ip)
-        return host
-
-    def _extract_dns_query(self, packet) -> Optional[str]:
-        """Extract the requested DNS domain from a packet."""
-        try:
-            if not packet.haslayer(DNS) or not packet.haslayer(UDP):
-                return None
-
-            dns_layer = packet[DNS]
-            if getattr(dns_layer, "qr", 0) != 0:
-                return None
-
-            if packet.haslayer(DNSQR):
-                qname = packet[DNSQR].qname
-            elif getattr(dns_layer, "qd", None):
-                qname = dns_layer.qd.qname
-            else:
-                return None
-
-            if isinstance(qname, bytes):
-                return qname.decode("utf-8", errors="ignore").rstrip(".")
-            return str(qname).rstrip(".")
-        except Exception:
-            return None
-
-    def start(self):
-        if self._running:
+    def _on_dns(self, frame) -> None:
+        message = frame.dns
+        if message is None or message.is_response or not message.questions:
             return
-
-        thread = threading.Thread(target=self._watch, args=[], daemon=True)
-        dns_thread = threading.Thread(target=self._dns_watch, args=[], daemon=True)
-
-        self._running = True
-        self._stop_event.clear()
-        self._dns_stop_event.clear()
-        self._thread = thread
-        self._dns_thread = dns_thread
-        thread.start()
-        dns_thread.start()
-
-    def stop(self):
-        self._running = False
-        self._stop_event.set()
-        self._dns_stop_event.set()
-
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=0.5)
-
-        if self._dns_thread and self._dns_thread.is_alive():
-            self._dns_thread.join(timeout=0.5)
-
-        self._thread = None
-        self._dns_thread = None
-
-    def _watch(self):
-        while self._running:
-            if self._stop_event.is_set():
-                break
-
-            iprange = (
-                self.iprange if self.iprange is not None else self._scanner.iprange
-            )
-
-            with self._hosts_lock:
-                hosts = list(self._hosts.values())
-                previous_ips = dict(self._host_ips)
-
-            if len(hosts) > 0:
-                current_hosts = self._scanner._active_scan_broadcast(
-                    iprange, show_progress=False
-                )
-                current_by_mac = {host.mac: host for host in current_hosts}
-
-                for host in hosts:
-                    if self._stop_event.is_set():
-                        break
-
-                    new_host = current_by_mac.get(host.mac)
-                    if new_host is None:
-                        continue
-
-                    old_ip = previous_ips.get(host.mac, host.ip)
-                    if old_ip != new_host.ip:
-                        self._reconnection_callback(host, new_host)
-                        self.record_reconnection(new_host, old_ip, new_host.ip)
-
-            if self._stop_event.wait(self.interval):
-                break
-
-    def _dns_watch(self):
-        """Async-style DNS sniffer thread (scapy sniff with short timeout)."""
-        while self._running and not self._dns_stop_event.is_set():
-            with self._hosts_lock:
-                watched_hosts = list(self._hosts.values())
-                mac_lookup = {host.mac.lower(): host for host in watched_hosts}
-                ip_lookup = {host.ip: host for host in watched_hosts}
-
-            if not watched_hosts:
-                if self._dns_stop_event.wait(0.25):
-                    break
-                continue
-
-            try:
-                sniff(
-                    iface=self._scanner.interface,
-                    prn=lambda pkt: self._process_dns_packet(pkt, mac_lookup, ip_lookup),
-                    filter="udp port 53",
-                    store=0,
-                    timeout=0.25,
-                )
-            except Exception:
-                if self._dns_stop_event.wait(0.25):
-                    break
-
-    def _process_dns_packet(self, packet, mac_lookup, ip_lookup):
-        """Process DNS request packets for watched hosts."""
-        if not self._running or self._dns_stop_event.is_set():
-            return
-
-        host = self._resolve_watch_host(packet, mac_lookup, ip_lookup)
+        host, src_ip = self._watched_for_frame(frame)
         if host is None:
             return
-
-        domain = self._extract_dns_query(packet)
+        domain = message.questions[0].name.rstrip(".")
         if not domain:
             return
+        self._append(
+            WatchLogEntry(
+                timestamp=float(self._clock()),
+                host_mac=host.mac,
+                domain=domain,
+                activity=self._classify_domain_activity(domain),
+                source_ip=src_ip,
+            )
+        )
 
-        self._update_host_watch_context(host, domain, source_ip=packet[IP].src if packet.haslayer(IP) else None)
+    # -- reconnection ------------------------------------------------------
+
+    @staticmethod
+    def _primary_ipv4(addresses) -> Optional[str]:
+        for address in addresses:
+            if address.family == 4:
+                return address.address
+        return None
+
+    def _on_registry_update(self, update) -> None:
+        if update.kind not in (HostUpdateKind.UPDATED, HostUpdateKind.ADDRESSES):
+            return
+        with self._lock:
+            if update.host.mac not in self._watched:
+                return
+        # The registry keeps previous addresses on change, so the new IP is the
+        # first IPv4 that was not present before; the old IP is the previous primary.
+        old_ip = self._primary_ipv4(update.old_addresses)
+        previous = set(update.old_addresses)
+        fresh = tuple(a for a in update.new_addresses if a not in previous)
+        new_ip = self._primary_ipv4(fresh)
+        if old_ip is None or new_ip is None or old_ip == new_ip:
+            return
+        self.record_reconnection(update.host, old_ip, new_ip)
+        if self._on_reconnect is not None:
+            self._on_reconnect(update.host, old_ip, new_ip)
+
+    def record_reconnection(self, host, old_ip: str, new_ip: str) -> None:
+        self._append(
+            WatchLogEntry(
+                timestamp=float(self._clock()),
+                host_mac=host.mac,
+                domain=f"{old_ip} -> {new_ip}",
+                activity="Reconnected",
+                source_ip=new_ip,
+            )
+        )
+
+    # -- targeted probing ----------------------------------------------------
+
+    def _probe_targets(self) -> list:
+        with self._lock:
+            targets = {mac: host for mac, host in self._watched.items()}
+        for host in self._registry.snapshot():
+            if host.state in (HostState.STALE, HostState.GHOST):
+                targets.setdefault(host.mac, host)
+        return list(targets.values())
+
+    def _probe_tick(self) -> None:
+        """Bus timer: pick due hosts and hand them to a worker thread.
+
+        ``probe_host`` waits for ARP replies delivered by the bus itself, so it
+        must never run on the bus thread.
+        """
+        now = float(self._clock())
+        targets = self._probe_targets()
+        due = []
+        with self._lock:
+            if not self._started:
+                return
+            if self._probe_thread is not None and self._probe_thread.is_alive():
+                return  # previous round still running; pick up due hosts next tick
+            live = {host.mac for host in targets}
+            for mac in list(self._probe_state):
+                if mac not in live:
+                    del self._probe_state[mac]
+            for host in targets:
+                state = self._probe_state.setdefault(host.mac, [now, 0.0])
+                if now >= state[0]:
+                    state[0] = float("inf")  # in flight until the worker reports
+                    due.append(host)
+            if not due:
+                return
+            self._probe_thread = threading.Thread(
+                target=self._run_probes, args=(due,), daemon=True
+            )
+            self._probe_thread.start()
+
+    def _run_probes(self, hosts) -> None:
+        for host in hosts:
+            try:
+                answered = bool(self._scanner.probe_host(host))
+            except Exception:
+                logger.warning("targeted probe failed for %s", host.mac, exc_info=True)
+                answered = False
+            now = float(self._clock())
+            with self._lock:
+                state = self._probe_state.get(host.mac)
+                if state is None:
+                    continue
+                if answered:
+                    state[1] = 0.0
+                    delay = self._backoff[0]
+                else:
+                    state[1] += 1.0
+                    delay = self._backoff[min(int(state[1]) - 1, len(self._backoff) - 1)]
+                state[0] = now + delay
