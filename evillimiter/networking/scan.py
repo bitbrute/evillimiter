@@ -26,9 +26,16 @@ from evillimiter.networking.host_registry import HostRegistry
 from evillimiter.networking.packet_bus import PacketFrame, PacketKind
 from evillimiter.networking.packet_parser import ip_int
 from evillimiter.networking.policy_model import Direction, HostAddress
-from evillimiter.networking.raw_socket_utils import serialize_arp_packet
+from evillimiter.networking.raw_socket_utils import (
+    serialize_arp_packet,
+    serialize_icmpv6_echo_request,
+)
 
 BROADCAST_MAC = "ff:ff:ff:ff:ff:ff"
+IPV6_ALL_NODES = "ff02::1"
+ICMPV6_ECHO_REPLY = 129
+ICMPV6_NEXT_HEADER = 58
+ICMPV6_ECHO_ID = 0x4576
 MAX_CANDIDATES = 4096
 BALANCED_PACING = 0.005
 STEALTH_JITTER = (0.015, 0.060)
@@ -67,6 +74,8 @@ class ScanStats:
     duration_seconds: float = 0.0
     cancelled: bool = False
     truncated: bool = False
+    ipv6_probed: int = 0
+    ipv6_skipped_reason: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -80,6 +89,7 @@ class _ScanState:
     pending: set[str] = field(default_factory=set)
     answered_macs: set[str] = field(default_factory=set)
     seen_macs: set[str] = field(default_factory=set)
+    ipv6: dict[str, str] = field(default_factory=dict)  # IPv6 address -> MAC
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -108,6 +118,12 @@ def _sort_key(host: Host) -> tuple[int, int, str]:
     return (first.family, ip_int(first.address), host.mac)
 
 
+def _usable_link_local(text: Any) -> Optional[str]:
+    from evillimiter.networking.utils import _usable_link_local as check
+
+    return check(text) if text is not None else None
+
+
 class HostScanner:
     def __init__(
         self,
@@ -123,6 +139,8 @@ class HostScanner:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         rng: Optional[random.Random] = None,
+        ipv6_source: Optional[Callable[[], Optional[str]]] = None,
+        gateway_ipv6: Optional[str] = None,
     ) -> None:
         self.interface = interface
         self.gateway_ip = gateway_ip
@@ -135,6 +153,10 @@ class HostScanner:
         self._clock = clock
         self._sleep = sleep
         self._rng = rng or random.Random()
+        self._ipv6_source = ipv6_source
+        self.gateway_ipv6 = gateway_ipv6
+        self._v6_local: Optional[str] = None
+        self._v6_gateway: Optional[str] = None
         self._lock = threading.Lock()
         self._scanning = False
         self._background_sub = None
@@ -157,9 +179,6 @@ class HostScanner:
             raise ScanError("scan range is required for active profiles")
         if options.profile is not ScanProfile.PASSIVE and not self.attacker_ip:
             raise ScanError("attacker IP is required for active scans")
-        if options.include_ipv6:
-            raise ScanError("include_ipv6 is not implemented until Task 16")
-
         candidates = self._candidates(network) if network is not None else []
         with self._lock:
             if self._scanning:
@@ -172,7 +191,11 @@ class HostScanner:
         known_before = {host.mac for host in self._registry.snapshot()}
         started = self._clock()
         arp_sub = self._bus.subscribe(PacketKind.ARP, self._make_arp_handler(state))
+        ipv6_subs: list = []
         try:
+            if options.include_ipv6:
+                # listeners subscribe before any active probe is sent
+                ipv6_subs = self._subscribe_ipv6(options.profile, state, stats)
             if options.profile is ScanProfile.PASSIVE:
                 self._passive_window(options.passive_duration, cancel, stats)
             else:
@@ -180,6 +203,12 @@ class HostScanner:
                 self._active_sweep(
                     options.profile, candidates, state, stats, cancel, progress
                 )
+                if (
+                    options.include_ipv6
+                    and options.profile is ScanProfile.BALANCED
+                    and not stats.cancelled
+                ):
+                    self._ipv6_sweep(state, stats, cancel)
                 if (
                     options.fingerprint
                     and options.profile is ScanProfile.BALANCED
@@ -189,6 +218,8 @@ class HostScanner:
                     self._enricher.probe_netbios(self._hosts_for(state, network))
         finally:
             arp_sub.cancel()
+            for sub in ipv6_subs:
+                sub.cancel()
             stats.duration_seconds = self._clock() - started
             with self._lock:
                 self._scanning = False
@@ -377,6 +408,137 @@ class HostScanner:
                 return True
             self._sleep(min(POLL_STEP, remaining))
 
+    # ------------------------------------------------------------- IPv6
+    def _local_ipv6(self) -> Optional[str]:
+        if self._ipv6_source is not None:
+            found = self._ipv6_source()
+        else:
+            from evillimiter.networking.utils import get_interface_link_local_ipv6
+
+            found = get_interface_link_local_ipv6(self.interface)
+        return _usable_link_local(found)
+
+    def _gateway_ipv6(self) -> Optional[str]:
+        if self.gateway_ipv6 is not None:
+            return _usable_link_local(self.gateway_ipv6)
+        from evillimiter.networking.utils import resolve_gateway_link_local_ipv6
+
+        return resolve_gateway_link_local_ipv6(self.interface, self._runner)
+
+    def _subscribe_ipv6(self, profile, state: _ScanState, stats: ScanStats) -> list:
+        """Subscribe passive IPv6 listeners; set source/gateway; never sends."""
+        self._v6_local = self._local_ipv6()
+        self._v6_gateway = self._gateway_ipv6()
+        if self._v6_local is None:
+            stats.ipv6_skipped_reason = (
+                "no IPv6 link-local source on interface; active IPv6 skipped"
+            )
+        return [
+            self._bus.subscribe(PacketKind.NDP, self._make_ndp_handler(state)),
+            self._bus.subscribe(PacketKind.IPV6, self._make_echo_handler(state)),
+        ]
+
+    def _is_v6_excluded(self, ip: str, mac: str) -> bool:
+        return ip in (self._v6_local, self._v6_gateway) or self._is_self(mac)
+
+    def _record_ipv6(
+        self, state: _ScanState, mac: str, ip: str, observed_at: float
+    ) -> None:
+        if ip is None or ip == "" or self._is_v6_excluded(ip, mac):
+            return
+        try:
+            address = ipaddress.IPv6Address(ip)
+        except ValueError:
+            return
+        if address.is_multicast or address.is_unspecified or address.is_loopback:
+            return
+        with state.lock:
+            state.ipv6[str(address)] = mac
+        try:
+            self._registry.observe(
+                HostObservation(
+                    mac=mac,
+                    addresses=(HostAddress(6, str(address)),),
+                    observed_at=observed_at,
+                )
+            )
+        except (TypeError, ValueError):
+            return
+
+    def _make_ndp_handler(self, state: _ScanState) -> Callable[[PacketFrame], None]:
+        def handler(frame: PacketFrame) -> None:
+            msg = frame.ndp
+            if msg is None or msg.kind not in ("na", "ns"):
+                return
+            mac = msg.src_mac or frame.ethernet.src_mac
+            ip = msg.target_ip if msg.kind == "na" else msg.src_ip
+            self._record_ipv6(state, mac, ip, self._clock())
+
+        return handler
+
+    def _make_echo_handler(self, state: _ScanState) -> Callable[[PacketFrame], None]:
+        def handler(frame: PacketFrame) -> None:
+            ip6 = frame.ipv6
+            if ip6 is None or ip6.next_header != ICMPV6_NEXT_HEADER:
+                return
+            body = ip6.payload
+            if len(body) < 8 or body[0] != ICMPV6_ECHO_REPLY:
+                return
+            ident = int.from_bytes(body[4:6], "big")
+            if ident != ICMPV6_ECHO_ID or ip6.dst_ip != self._v6_local:
+                return
+            self._record_ipv6(
+                state, frame.ethernet.src_mac, ip6.src_ip, self._clock()
+            )
+
+        return handler
+
+    def _ipv6_sweep(
+        self, state: _ScanState, stats: ScanStats, cancel: Optional[threading.Event]
+    ) -> None:
+        """One multicast Echo to ff02::1, then unicast retries to learned addresses."""
+        if self._v6_local is None:
+            return
+        self._send_echo(IPV6_ALL_NODES, None, 1, stats)
+        if not self._wait_ipv6(RETRY_INTERVAL, cancel, stats):
+            return
+        with state.lock:
+            targets = sorted(state.ipv6.items(), key=lambda kv: ip_int(kv[0]))
+        for ip, mac in targets[:MAX_CANDIDATES]:
+            if cancel is not None and cancel.is_set():
+                stats.cancelled = True
+                return
+            self._send_echo(ip, mac, 2, stats)
+        self._wait_ipv6(RETRY_INTERVAL, cancel, stats)
+
+    def _send_echo(
+        self, dst_ip: str, dst_mac: Optional[str], sequence: int, stats: ScanStats
+    ) -> None:
+        self._bus.send_frame(
+            serialize_icmpv6_echo_request(
+                self.local_mac,
+                self._v6_local,
+                dst_ip,
+                dst_mac,
+                identifier=ICMPV6_ECHO_ID,
+                sequence=sequence,
+            )
+        )
+        stats.ipv6_probed += 1
+
+    def _wait_ipv6(
+        self, timeout: float, cancel: Optional[threading.Event], stats: ScanStats
+    ) -> bool:
+        deadline = self._clock() + timeout
+        while True:
+            if cancel is not None and cancel.is_set():
+                stats.cancelled = True
+                return False
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                return True
+            self._sleep(min(POLL_STEP, remaining))
+
     def _send_probe(self, ip: str) -> None:
         self._bus.send_frame(
             serialize_arp_packet(
@@ -393,6 +555,8 @@ class HostScanner:
     ) -> tuple[Host, ...]:
         with state.lock:
             macs = set(state.answered_macs) | set(state.seen_macs)
+            v6_macs = set(state.ipv6.values())
+        macs |= v6_macs
         hosts: list[Host] = []
         for mac in macs:
             host = self._registry.get_by_mac(mac)
@@ -403,10 +567,13 @@ class HostScanner:
                 for a in host.addresses
             ):
                 continue
-            if network is not None and not any(
-                ipaddress.ip_address(a.address) in network
-                for a in host.ipv4_addresses
-            ):
+            if network is not None and host.ipv4_addresses:
+                if not any(
+                    ipaddress.ip_address(a.address) in network
+                    for a in host.ipv4_addresses
+                ):
+                    continue
+            elif network is not None and mac not in v6_macs:
                 continue
             hosts.append(host)
         hosts.sort(key=_sort_key)

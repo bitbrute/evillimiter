@@ -1,3 +1,4 @@
+import ipaddress
 import re
 import netifaces
 from scapy.all import ARP, Ether, srp1  # pylint: disable=no-name-in-module
@@ -23,6 +24,55 @@ def get_default_gateway():
     gateways = netifaces.gateways()
     if "default" in gateways and netifaces.AF_INET in gateways["default"]:
         return gateways["default"][netifaces.AF_INET][0]
+
+
+def _usable_link_local(text):
+    """Return the bare fe80::/10 address string, or None (scope suffix stripped)."""
+    try:
+        address = ipaddress.IPv6Address(str(text).split("%", 1)[0])
+    except ValueError:
+        return None
+    return str(address) if address.is_link_local else None
+
+
+def get_interface_link_local_ipv6(interface):
+    """
+    Returns the first IPv6 link-local (fe80::/10) address of an interface, or None
+    """
+    try:
+        addresses = netifaces.ifaddresses(interface).get(netifaces.AF_INET6, [])
+    except ValueError:
+        return None
+    for entry in addresses:
+        found = _usable_link_local(entry.get("addr", ""))
+        if found is not None:
+            return found
+    return None
+
+
+def resolve_gateway_link_local_ipv6(interface, runner):
+    """
+    Returns the default route's IPv6 link-local next hop on an interface, or None.
+    Runs `ip -6 route show default dev IFACE` as argv (no shell).
+    """
+    result = runner.run(
+        ["ip", "-6", "route", "show", "default", "dev", interface],
+        root=False,
+        timeout=5.0,
+    )
+    if not result.ok:
+        return None
+    for line in result.stdout.splitlines():
+        tokens = line.split()
+        if "via" not in tokens:
+            continue
+        index = tokens.index("via")
+        if index + 1 >= len(tokens):
+            continue
+        found = _usable_link_local(tokens[index + 1])
+        if found is not None:
+            return found
+    return None
 
 
 def get_default_netmask(interface):
