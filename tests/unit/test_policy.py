@@ -446,3 +446,56 @@ def test_evaluate_is_pure_and_reports_reasons(env):
     assert isinstance(eff, EffectivePolicy)
     assert eff.upload.kind is PolicyKind.BLOCK
     assert eff.reason.get(Direction.OUTGOING) in ("manual", "persisted", "whitelist", "monopoly", "quota", "none", "inactive")
+
+
+# -- fix round 1: quota crash, undo persist restore, clear BOTH ----------------
+
+
+def test_tick_after_ttl_expiry_keeps_quota_dict(env):
+    host = make_host()
+    env.registry.hosts.append(host)
+    spec = PolicySpec(PolicyKind.LIMIT, rate=BitRate(1000), quota_bytes=1000,
+                      expires_at=NOW + 60)
+    env.pm.apply_command([host], Direction.BOTH, spec, persist=True)
+    env.monitor.totals[MAC_A] = FakeMon(up=1001, down=1001)
+    env.pm.tick(NOW + 1)  # quota exceeded -> BLOCK override
+    assert host.policy_for(Direction.OUTGOING).kind is PolicyKind.BLOCK
+    # TTL expiry path: should not crash; _quota must stay a dict
+    env.pm.tick(NOW + 61)
+    assert host.policy_for(Direction.OUTGOING).kind is PolicyKind.NONE
+    # next quota check must not raise AttributeError
+    env.monitor.totals[MAC_A] = FakeMon(up=2000, down=2000)
+    env.pm.apply_command([host], Direction.OUTGOING,
+                          PolicySpec(PolicyKind.LIMIT, rate=BitRate(1000), quota_bytes=1000))
+    env.pm.tick(NOW + 2)
+
+
+def test_undo_restores_prior_persisted_binding(env):
+    host = make_host()
+    env.registry.hosts.append(host)
+    spec1 = PolicySpec(PolicyKind.BLOCK, expires_at=NOW + 300)
+    spec2 = PolicySpec(PolicyKind.LIMIT, rate=BitRate(999), expires_at=NOW + 600)
+    env.pm.apply_command([host], Direction.OUTGOING, spec1, persist=True)
+    env.pm.apply_command([host], Direction.OUTGOING, spec2, persist=True)
+    data = env.store.load()
+    out = [b for b in data.bindings if b.mac == MAC_A and b.direction is Direction.OUTGOING]
+    assert out and out[0].spec.kind is PolicyKind.LIMIT
+    assert env.pm.undo() is True
+    data2 = env.store.load()
+    out2 = [b for b in data2.bindings if b.mac == MAC_A and b.direction is Direction.OUTGOING]
+    assert out2 and out2[0].spec.kind is PolicyKind.BLOCK, "undo must restore prior persisted binding"
+
+
+def test_clear_both_removes_persisted_upload_and_download(env):
+    host = make_host()
+    env.registry.hosts.append(host)
+    spec = PolicySpec(PolicyKind.LIMIT, rate=BitRate(1000), quota_bytes=500)
+    env.pm.apply_command([host], Direction.BOTH, spec, persist=True)
+    data = env.store.load()
+    assert any(b.mac == MAC_A and b.direction is Direction.OUTGOING for b in data.bindings)
+    assert any(b.mac == MAC_A and b.direction is Direction.INCOMING for b in data.bindings)
+    env.pm.clear_command([host], Direction.BOTH)
+    data2 = env.store.load()
+    assert not any(b.mac == MAC_A for b in data2.bindings), "clear BOTH must remove persisted upload+download rows"
+    assert host.policy_for(Direction.OUTGOING).kind is PolicyKind.NONE
+    assert host.policy_for(Direction.INCOMING).kind is PolicyKind.NONE

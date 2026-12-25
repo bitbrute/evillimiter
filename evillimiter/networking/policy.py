@@ -311,6 +311,7 @@ class PolicyManager:
             return
 
         before = {host.mac: {d: host.policy_for(d) for d in dirs} for host in hosts}
+        bind_before = list(self._bindings)
         self._controller.call(lambda: self._apply_hosts(hosts, dirs, spec, persist, now))
         for host in hosts:
             self._audit(
@@ -328,6 +329,7 @@ class PolicyManager:
                 spec,
                 persist,
                 now,
+                bind_before,
             )
 
     def _apply_hosts(
@@ -411,18 +413,26 @@ class PolicyManager:
         for host in hosts:
             self._audit("free", host.mac, direction, "none", "ok")
         before = {host.mac: {d: host.policy_for(d) for d in dirs} for host in hosts}
+        bind_before = list(self._bindings)
         self._controller.call(
-            lambda: self._clear_hosts(hosts, direction, dirs, remove_persisted, now, before)
+            lambda: self._clear_hosts(hosts, dirs, remove_persisted)
         )
+        for host in hosts:
+            self._record_undo(
+                host,
+                dirs,
+                before[host.mac],
+                _NONE,
+                remove_persisted,
+                now,
+                bind_before,
+            )
 
     def _clear_hosts(
         self,
         hosts: Sequence[Host],
-        direction: Direction,
         dirs: tuple[Direction, ...],
         remove_persisted: bool,
-        now: float,
-        before: dict,
     ) -> None:
         for host in hosts:
             self._quota_clear(host, dirs)
@@ -434,17 +444,9 @@ class PolicyManager:
                 self._bindings = [
                     b
                     for b in self._bindings
-                    if not (b.mac == host.mac and b.direction is direction)
+                    if not (b.mac == host.mac and b.direction in dirs)
                 ]
                 self._persist_store()
-            self._record_undo(
-                host,
-                dirs,
-                before.get(host.mac, {d: host.policy_for(d) for d in dirs}),
-                _NONE,
-                remove_persisted,
-                now,
-            )
 
     # -- undo ----------------------------------------------------------------------
 
@@ -456,6 +458,7 @@ class PolicyManager:
         after: PolicySpec,
         persisted: bool,
         now: float,
+        bind_before: Optional[list] = None,
     ) -> None:
         self._undo_stack.append(
             {
@@ -465,6 +468,7 @@ class PolicyManager:
                 "after": after,
                 "persisted": persisted,
                 "now": now,
+                "bind_before": bind_before,
             }
         )
         if len(self._undo_stack) > UNDO_LIMIT:
@@ -484,6 +488,12 @@ class PolicyManager:
                     if manual.get(d) is record["after"]:
                         manual.pop(d, None)
                 self._controller.apply_effective(host, d, spec)
+        bind_before = record.get("bind_before")
+        if bind_before is not None:
+            kept = [b for b in self._bindings if b.mac != record["mac"] or b.direction not in record["dirs"]]
+            prior = [b for b in bind_before if b.mac == record["mac"] and b.direction in record["dirs"]]
+            self._bindings = kept + prior
+            self._persist_store()
         self._audit("undo", record["mac"], None, "none", "ok", "restored")
         return True
 
@@ -523,6 +533,7 @@ class PolicyManager:
         if expired:
             for binding in expired:
                 self._bindings.remove(binding)
+                self._quota.pop((binding.mac, binding.direction), None)
                 self._audit(
                     "expired",
                     binding.mac,
@@ -532,9 +543,6 @@ class PolicyManager:
                     f"expires_at={binding.spec.expires_at}",
                 )
             self._persist_store()
-            self._quota = {
-                k for k in self._quota
-            }
         for host in self._registry.snapshot():
             key = self._fingerprint_mismatch(host)
             if key is not None and key not in self._mismatch_audited:
