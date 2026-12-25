@@ -4,6 +4,10 @@
 translates them into ``HostObservation`` values for the ``HostRegistry``.  It
 never sends packets, opens sockets, or runs commands; bus callbacks only do
 parsing-free bookkeeping and one registry ``observe`` call.
+
+Address claims are accepted only when the sender claims its own address: an
+ARP sender MAC must match the Ethernet source, and mDNS/SSDP addresses must
+equal the frame's IP source.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from evillimiter.networking.host import (
     HostFingerprint,
     HostObservation,
     NameSource,
+    normalize_mac,
 )
 from evillimiter.networking.host_registry import HostRegistry
 from evillimiter.networking.packet_bus import PacketFrame, PacketKind
@@ -26,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 _RTYPE_A = 1
 _RTYPE_PTR = 12
+_RTYPE_TXT = 16
 _RTYPE_AAAA = 28
 _RTYPE_SRV = 33
 
@@ -50,22 +56,40 @@ def _host_address(text: Any) -> Optional[HostAddress]:
 
 
 def _usable_mac(mac: Any) -> Optional[str]:
-    if not isinstance(mac, str):
-        return None
     try:
-        octets = [int(part, 16) for part in mac.split(":")]
-    except ValueError:
+        canonical = normalize_mac(mac)
+    except (TypeError, ValueError):
         return None
-    if len(octets) != 6 or octets == [0] * 6 or octets[0] & 1:
-        return None  # zero, broadcast/multicast
-    if octets == [0xFF] * 6:
+    octets = bytes.fromhex(canonical.replace(":", ""))
+    if octets == bytes(6) or octets[0] & 1:  # zero, or group bit (multicast/broadcast)
         return None
-    return mac.lower()
+    return canonical
+
+
+def _frame_source(frame: PacketFrame) -> Optional[str]:
+    if frame.ipv4 is not None:
+        return frame.ipv4.src_ip
+    if frame.ipv6 is not None:
+        return frame.ipv6.src_ip
+    return None
 
 
 def _first_label(name: str) -> Optional[str]:
     label = name.rstrip(".").split(".", 1)[0]
     return label or None
+
+
+def _service_of(owner: str) -> Optional[str]:
+    """Return the service type of a DNS-SD owner name.
+
+    ``Living.Room._ipp._tcp.local`` -> ``_ipp._tcp.local``; instance names may
+    contain dots, so the service starts at the first ``_`` label.
+    """
+    labels = owner.rstrip(".").split(".")
+    for index, label in enumerate(labels):
+        if label.startswith("_"):
+            return ".".join(labels[index:])
+    return None
 
 
 class DiscoveryEngine:
@@ -89,7 +113,8 @@ class DiscoveryEngine:
         self._bus = bus
         self._registry = registry
         self._include_ipv6 = bool(include_ipv6)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._started = False
         self._subscriptions: list[Any] = []
         self._gateway_mac: Optional[str] = None
         self._gateway_link_local: Optional[str] = None
@@ -104,17 +129,24 @@ class DiscoveryEngine:
 
     def start(self) -> None:
         with self._lock:
-            if self._subscriptions:
+            if self._started:
                 return
-        subscriptions = [
-            self._bus.subscribe(kind, self._handle) for kind in self._KINDS
-        ]
-        with self._lock:
+            self._started = True
+            subscriptions: list[Any] = []
+            try:
+                for kind in self._KINDS:
+                    subscriptions.append(self._bus.subscribe(kind, self._handle))
+            except Exception:
+                for subscription in subscriptions:
+                    subscription.cancel()
+                self._started = False
+                raise
             self._subscriptions = subscriptions
 
     def stop(self) -> None:
         with self._lock:
             subscriptions, self._subscriptions = self._subscriptions, []
+            self._started = False
         for subscription in subscriptions:
             subscription.cancel()
 
@@ -132,8 +164,8 @@ class DiscoveryEngine:
                 self._on_ssdp(frame)
             elif frame.ndp is not None:
                 self._on_ndp(frame)
-        except Exception:  # never let one bad frame escape the bus thread
-            logger.debug("discovery dropped frame", exc_info=True)
+        except Exception:  # isolate bus thread from registry/parser bugs
+            logger.warning("discovery frame handling failed", exc_info=True)
 
     def _accept_mac(self, mac: Any) -> Optional[str]:
         usable = _usable_mac(mac)
@@ -153,6 +185,9 @@ class DiscoveryEngine:
 
     def _on_arp(self, frame: PacketFrame) -> None:
         arp = frame.arp
+        # The claim must come from the NIC that sent it.
+        if _usable_mac(arp.sender_mac) != _usable_mac(frame.ethernet.src_mac):
+            return
         mac = self._accept_mac(arp.sender_mac)
         address = _host_address(arp.sender_ip)
         if mac is None or address is None:
@@ -182,6 +217,7 @@ class DiscoveryEngine:
         mac = self._accept_mac(frame.ethernet.src_mac)
         if mac is None:
             return
+        source = _frame_source(frame)
         addresses: list[HostAddress] = []
         services: list[str] = []
         name: Optional[str] = None
@@ -190,18 +226,24 @@ class DiscoveryEngine:
                 if record.rtype == _RTYPE_AAAA and not self._include_ipv6:
                     continue
                 address = _host_address(record.value)
-                if address is not None:
+                # Only accept an address the sender announces for itself.
+                if address is not None and address.address == source:
                     addresses.append(address)
             elif record.rtype == _RTYPE_PTR:
-                if record.name.startswith("_"):
-                    services.append(record.name.rstrip("."))
-            elif record.rtype == _RTYPE_SRV and isinstance(record.value, tuple):
-                target = str(record.value[-1])
-                if name is None:
-                    name = _first_label(target)
-                instance, _, service = record.name.partition(".")
-                if service.startswith("_"):
-                    services.append(service.rstrip("."))
+                service = _service_of(record.name)
+                if service is not None:
+                    services.append(service)
+            elif record.rtype == _RTYPE_SRV:
+                if isinstance(record.value, tuple) and len(record.value) == 4:
+                    if name is None:
+                        name = _first_label(str(record.value[-1]))
+                    service = _service_of(record.name)
+                    if service is not None:
+                        services.append(service)
+            elif record.rtype == _RTYPE_TXT:
+                service = _service_of(record.name)
+                if service is not None:
+                    services.append(service)
         if not addresses and not services and name is None:
             return
         fingerprint = HostFingerprint(mdns_services=tuple(services)) if services else None
@@ -217,13 +259,7 @@ class DiscoveryEngine:
         mac = self._accept_mac(frame.ethernet.src_mac)
         if mac is None:
             return
-        if frame.ipv4 is not None:
-            source = frame.ipv4.src_ip
-        elif frame.ipv6 is not None:
-            source = frame.ipv6.src_ip
-        else:
-            return
-        address = _host_address(source)
+        address = _host_address(_frame_source(frame))
         if address is None:
             return
         self._observe(mac, (address,))
@@ -257,4 +293,5 @@ class DiscoveryEngine:
         mac = _usable_mac(msg.src_mac or frame.ethernet.src_mac)
         with self._lock:
             self._gateway_link_local = str(source)
-            self._gateway_mac = mac
+            if mac is not None:  # keep the previously learned MAC on a bad RA
+                self._gateway_mac = mac
