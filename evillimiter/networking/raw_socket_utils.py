@@ -17,11 +17,18 @@ Performance Target:
 Author: Advanced Network Operations
 """
 
+import ipaddress
 import socket
 import struct
 import sys
 from typing import Tuple, Optional, List, Dict
 from dataclasses import dataclass
+
+from .app_parsers import (
+    NdpMessage,
+    parse_ipv6_ndp,
+    parse_ndp,
+)
 
 
 @dataclass
@@ -127,56 +134,198 @@ def serialize_arp_packet(
     return eth_header + arp_header
 
 
-def serialize_ipv6_router_solicitation(
-    src_mac: str, src_ipv6: str, dst_ipv6: str = "ff02::1"
+def _ipv6_bytes(address: str) -> bytes:
+    """Validate and pack an IPv6 address string."""
+    try:
+        return ipaddress.IPv6Address(address).packed
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid IPv6 address: {address!r}") from exc
+
+
+def _ethernet_dst_mac(dst_ipv6_bytes: bytes, dst_mac: Optional[str]) -> bytes:
+    """Resolve an Ethernet destination MAC, deriving IPv6 multicast MACs."""
+    if dst_mac is not None:
+        mac_bytes = mac_to_bytes(dst_mac)
+        if len(mac_bytes) != 6:
+            raise ValueError(f"invalid MAC address: {dst_mac!r}")
+        return mac_bytes
+    if dst_ipv6_bytes and dst_ipv6_bytes[0] == 0xFF:
+        return b"\x33\x33" + dst_ipv6_bytes[-4:]
+    raise ValueError("dst_mac is required for unicast IPv6 destinations")
+
+
+def _uint16(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 0xFFFF:
+        raise ValueError(f"{name} must be in range 0..65535: {value!r}")
+    return value
+
+
+def _build_ipv6_icmpv6_frame(
+    src_mac: str,
+    src_ipv6: str,
+    dst_ipv6: str,
+    dst_mac: Optional[str],
+    icmp: bytes,
+    hop_limit: int,
 ) -> bytes:
-    """
-    Serialize ICMPv6 Router Solicitation packet for IPv6 device discovery.
+    """Wrap an ICMPv6 payload with checksum, IPv6, and Ethernet headers."""
+    src_ipv6_bytes = _ipv6_bytes(src_ipv6)
+    dst_ipv6_bytes = _ipv6_bytes(dst_ipv6)
+    src_mac_bytes = mac_to_bytes(src_mac)
+    dst_mac_bytes = _ethernet_dst_mac(dst_ipv6_bytes, dst_mac)
 
-    Args:
-        src_mac: Source MAC address
-        src_ipv6: Source IPv6 address (link-local, e.g., 'fe80::1')
-        dst_ipv6: Destination IPv6 (default: ff02::1 all-nodes multicast)
+    if len(src_mac_bytes) != 6:
+        raise ValueError(f"invalid MAC address: {src_mac!r}")
+    if len(icmp) < 4:
+        raise ValueError("ICMPv6 payload is too short")
+    if len(icmp) > 0xFFFF:
+        raise ValueError("ICMPv6 payload exceeds IPv6 payload length")
+    if isinstance(hop_limit, bool) or not isinstance(hop_limit, int) or not 0 <= hop_limit <= 255:
+        raise ValueError(f"hop_limit must be in range 0..255: {hop_limit!r}")
 
-    Returns:
-        Complete Ethernet + IPv6 + ICMPv6 packet as bytes
-    """
-    src_mac_bytes = bytes.fromhex(src_mac.replace(":", ""))
-    dst_mac_bytes = bytes.fromhex("33:33:00:00:00:01")  # IPv6 multicast MAC
+    body = bytearray(icmp)
+    body[2:4] = b"\x00\x00"
+    checksum = icmpv6_checksum(src_ipv6, dst_ipv6, bytes(body))
+    body[2:4] = struct.pack(">H", checksum)
 
-    # Ethernet header
-    eth_header = (
-        dst_mac_bytes + src_mac_bytes + struct.pack(">H", 0x86DD)
-    )  # 0x86dd = IPv6
-
-    # IPv6 addresses to bytes
-    src_ipv6_bytes = socket.inet_pton(socket.AF_INET6, src_ipv6)
-    dst_ipv6_bytes = socket.inet_pton(socket.AF_INET6, dst_ipv6)
-
-    # IPv6 header (40 bytes minimum)
-    # Format: version+traffic_class+flow_label (4) + payload_len (2) + next_header (1) +
-    #         hop_limit (1) + src_addr (16) + dst_addr (16)
+    eth_header = dst_mac_bytes + src_mac_bytes + struct.pack(">H", 0x86DD)
     ipv6_header = struct.pack(
-        ">4s2sBB16s16s",
-        struct.pack(">I", 0x60000000),  # Version 6, traffic class 0, flow label 0
-        struct.pack(">H", 8),  # Payload length (ICMPv6 solicitation = 8 bytes)
-        58,  # Next header (ICMPv6 = 58)
-        255,  # Hop limit
+        ">IHBB16s16s",
+        0x60000000,  # version 6, traffic class 0, flow label 0
+        len(body),
+        58,  # ICMPv6
+        hop_limit,
         src_ipv6_bytes,
         dst_ipv6_bytes,
     )
+    return eth_header + ipv6_header + bytes(body)
 
-    # ICMPv6 Router Solicitation (8 bytes)
-    # Format: type (1) + code (1) + checksum (2) + reserved (4)
-    icmpv6_solicitation = struct.pack(
-        ">BBH4s",
-        133,  # ICMPv6 Type: Router Solicitation
-        0,  # Code: always 0
-        0,  # Checksum (simplified, ignoring for raw send)
-        b"\x00\x00\x00\x00",  # Reserved
+
+def icmpv6_checksum(src_ip: str, dst_ip: str, icmp_payload: bytes) -> int:
+    """Compute the RFC 4443 ICMPv6 checksum over the IPv6 pseudo-header.
+
+    The payload is summed as-is, so a complete valid ICMPv6 message (including
+    its checksum field) yields ``0``.  Build payloads with the checksum field
+    zeroed before calling and store the returned value there.
+    """
+    src_bytes = _ipv6_bytes(src_ip)
+    dst_bytes = _ipv6_bytes(dst_ip)
+    payload = bytes(icmp_payload)
+    pseudo_header = (
+        src_bytes
+        + dst_bytes
+        + struct.pack(">I", len(payload) & 0xFFFFFFFF)
+        + b"\x00\x00\x00\x3a"
+    )
+    data = pseudo_header + payload
+    total = 0
+    even_end = len(data) - (len(data) & 1)
+    for index in range(0, even_end, 2):
+        total += (data[index] << 8) | data[index + 1]
+    if len(data) & 1:
+        total += data[-1] << 8
+    while total > 0xFFFF:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def serialize_icmpv6_echo_request(
+    src_mac: str,
+    src_ipv6: str,
+    dst_ipv6: str = "ff02::1",
+    dst_mac: Optional[str] = None,
+    identifier: int = 0,
+    sequence: int = 0,
+    payload: bytes = b"",
+    hop_limit: int = 64,
+) -> bytes:
+    """Serialize an Ethernet + IPv6 + ICMPv6 Echo Request frame."""
+    identifier = _uint16(identifier, "identifier")
+    sequence = _uint16(sequence, "sequence")
+    payload_bytes = bytes(payload)
+    icmp = struct.pack(">BBHHH", 128, 0, 0, identifier, sequence) + payload_bytes
+    return _build_ipv6_icmpv6_frame(
+        src_mac, src_ipv6, dst_ipv6, dst_mac, icmp, hop_limit
     )
 
-    return eth_header + ipv6_header + icmpv6_solicitation
+
+def serialize_neighbor_advertisement(
+    src_mac: str,
+    src_ipv6: str,
+    target_ipv6: str,
+    target_mac: str,
+    override: bool = True,
+    dst_ipv6: str = "ff02::1",
+    dst_mac: Optional[str] = None,
+    router: bool = False,
+    solicited: bool = False,
+    hop_limit: int = 255,
+) -> bytes:
+    """Serialize an ICMPv6 Neighbor Advertisement with a Target LLADDR option."""
+    target_bytes = _ipv6_bytes(target_ipv6)
+    target_mac_bytes = mac_to_bytes(target_mac)
+    if len(target_mac_bytes) != 6:
+        raise ValueError(f"invalid MAC address: {target_mac!r}")
+    flags = 0
+    if router:
+        flags |= 0x80000000
+    if solicited:
+        flags |= 0x40000000
+    if override:
+        flags |= 0x20000000
+    icmp = (
+        struct.pack(">BBHI16s", 136, 0, 0, flags, target_bytes)
+        + b"\x02\x01"
+        + target_mac_bytes
+    )
+    return _build_ipv6_icmpv6_frame(
+        src_mac, src_ipv6, dst_ipv6, dst_mac, icmp, hop_limit
+    )
+
+
+def serialize_router_advertisement(
+    src_mac: str,
+    src_ipv6: str,
+    router_lifetime: int,
+    dst_ipv6: str = "ff02::1",
+    dst_mac: Optional[str] = None,
+    cur_hop_limit: int = 64,
+    managed: bool = False,
+    other: bool = False,
+    hop_limit: int = 255,
+) -> bytes:
+    """Serialize a Router Advertisement with a Source LLADDR option."""
+    router_lifetime = _uint16(router_lifetime, "router_lifetime")
+    cur_hop_limit = _uint16(cur_hop_limit, "cur_hop_limit")
+    if cur_hop_limit > 255:
+        raise ValueError(f"cur_hop_limit must be in range 0..255: {cur_hop_limit!r}")
+    src_mac_bytes = mac_to_bytes(src_mac)
+    if len(src_mac_bytes) != 6:
+        raise ValueError(f"invalid MAC address: {src_mac!r}")
+    flags = (0x80 if managed else 0) | (0x40 if other else 0)
+    icmp = (
+        struct.pack(
+            ">BBHBBHII", 134, 0, 0, cur_hop_limit, flags, router_lifetime, 0, 0
+        )
+        + b"\x01\x01"
+        + src_mac_bytes
+    )
+    return _build_ipv6_icmpv6_frame(
+        src_mac, src_ipv6, dst_ipv6, dst_mac, icmp, hop_limit
+    )
+
+
+def serialize_ipv6_router_solicitation(
+    src_mac: str,
+    src_ipv6: str,
+    dst_ipv6: str = "ff02::1",
+    dst_mac: Optional[str] = None,
+) -> bytes:
+    """Serialize an Ethernet + IPv6 + ICMPv6 Router Solicitation frame."""
+    icmp = struct.pack(">BBH4s", 133, 0, 0, b"\x00\x00\x00\x00")
+    return _build_ipv6_icmpv6_frame(
+        src_mac, src_ipv6, dst_ipv6, dst_mac, icmp, 255
+    )
 
 
 def parse_arp_reply(packet: bytes) -> Optional[ARPPacket]:
@@ -240,47 +389,22 @@ def parse_arp_reply(packet: bytes) -> Optional[ARPPacket]:
 def parse_ipv6_neighbor_advertisement(
     packet: bytes,
 ) -> Optional[IPv6NeighborAdvertisement]:
-    """
-    Parse ICMPv6 Neighbor Advertisement from raw bytes.
+    """Parse ICMPv6 Neighbor Advertisement from a raw Ethernet frame.
 
-    Args:
-        packet: Raw packet bytes from socket.recv()
-
-    Returns:
-        IPv6NeighborAdvertisement with extracted fields, or None if parsing fails
+    The source link-layer MAC is read from the Target Link-Layer Address
+    option at the wire offset after the 24-byte NA body (Ethernet 14 + IPv6
+    40 + ICMPv6 fixed 24 = option start 78).
     """
     try:
-        # Verify minimum length
-        if len(packet) < 14 + 40 + 8:  # Ethernet + IPv6 + minimal ICMPv6 NA
+        ndp = parse_ipv6_ndp(packet)
+        if ndp is None or ndp.kind != "na":
             return None
-
-        # Extract source IPv6 from IPv6 header (bytes 22-38)
-        src_ipv6_bytes = packet[22:38]
-        src_ipv6 = socket.inet_ntop(socket.AF_INET6, src_ipv6_bytes)
-
-        # Extract ICMPv6 header at offset 54 (14 Eth + 40 IPv6)
-        icmpv6_type = packet[54]
-
-        # Only process Neighbor Advertisements (type 136)
-        if icmpv6_type != 136:
+        if not ndp.src_ip or not ndp.src_mac:
             return None
-
-        # Extract source MAC from Neighbor Advertisement options (at offset ~62)
-        # Format: ICMPv6 NA header (24) + LLADDR option (8+ bytes)
-        # Simplified: assume LLADDR option is present
-        if len(packet) >= 78:  # 14 Eth + 40 IPv6 + 24 ICMPv6 NA
-            # LLADDR option type 2, length 1 unit (8 bytes per unit)
-            lladdr_offset = 62
-            if packet[lladdr_offset] == 2:  # LLADDR option
-                mac_bytes = packet[lladdr_offset + 2 : lladdr_offset + 8]
-                src_mac = ":".join(f"{b:02x}" for b in mac_bytes)
-
-                return IPv6NeighborAdvertisement(
-                    source_ipv6=src_ipv6, source_mac=src_mac
-                )
-
-        return None
-    except (struct.error, socket.error, IndexError):
+        return IPv6NeighborAdvertisement(
+            source_ipv6=ndp.src_ip, source_mac=ndp.src_mac
+        )
+    except (struct.error, ValueError, IndexError, TypeError):
         return None
 
 
@@ -314,7 +438,12 @@ def build_arp_gratuitous_reply(
 
 def mac_to_bytes(mac: str) -> bytes:
     """Convert MAC address string to bytes (fast, no allocation)."""
-    return bytes.fromhex(mac.replace(":", ""))
+    if not isinstance(mac, str):
+        raise ValueError(f"invalid MAC address: {mac!r}")
+    raw = bytes.fromhex(mac.replace(":", ""))
+    if len(raw) != 6:
+        raise ValueError(f"invalid MAC address: {mac!r}")
+    return raw
 
 
 def mac_from_bytes(mac_bytes: bytes) -> str:
