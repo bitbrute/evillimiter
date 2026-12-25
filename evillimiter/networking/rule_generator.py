@@ -1,138 +1,104 @@
-"""Centralized builders for tc/iptables command strings.
+"""Argv builders for iptables/ip6tables and tc.
 
-This module keeps the shell command templates in one place so the rest of the
-codebase can request a rule instead of re-assembling the same string in several
-functions.
+Every builder returns ``list[str]`` for ``CommandRunner.run``. No shell strings.
+Owned mangle marks carry the ``evillimiter-v2`` comment; tc root is handle ``10:``.
 """
 
+from __future__ import annotations
+
 from typing import List
-import shutil
 
-
-# Resolve binary paths lazily at import time without importing other project
-# modules to avoid circular imports (do not import evillimiter.common.globals here).
-def _locate_bin(name: str, fallbacks=None) -> str:
-    path = shutil.which(name)
-    if path:
-        return path
-    if fallbacks:
-        for p in fallbacks:
-            try:
-                # simple existence check
-                with open(p, "rb"):
-                    return p
-            except Exception:
-                continue
-    # final fallback to the plain name so shell can resolve via PATH at runtime
-    return name
-
-
-# Common binaries used by rule builders
-BIN_IPTABLES = _locate_bin("iptables", ["/sbin/iptables", "/usr/sbin/iptables"])
-BIN_TC = _locate_bin("tc", ["/sbin/tc", "/usr/sbin/tc"])
+COMMENT = "evillimiter-v2"
+ROOT_HANDLE = "10:"
+DEFAULT_CLASS_ID = 30
+IPV6_PRIO_OFFSET = 1000
 
 
 class RuleGenerator:
-    """Single source of truth for command string assembly."""
+    """Single source of argv assembly for firewall marks and tc objects."""
 
     @staticmethod
-    def _address_flag(direction: str) -> str:
-        if direction not in ("src", "dst"):
-            raise ValueError("direction must be 'src' or 'dst'")
-        return "-s" if direction == "src" else "-d"
-
-    @staticmethod
-    def forward_reject(action: str, ip: str, direction: str, protocol: str) -> str:
-        reject_with = "tcp-reset" if protocol == "tcp" else "icmp-port-unreachable"
-        return (
-            f"{BIN_IPTABLES} -t filter {action} FORWARD "
-            f"{RuleGenerator._address_flag(direction)} {ip} "
-            f"-p {protocol} -j REJECT --reject-with {reject_with}"
-        )
-
-    @staticmethod
-    def forward_reject_rules(action: str, ip: str, direction: str) -> List[str]:
+    def iptables_mark(
+        action: str,
+        table: str,
+        chain: str,
+        address: str,
+        mark: int,
+        match_flag: str,
+        family: int = 4,
+    ) -> List[str]:
+        binary = "ip6tables" if family == 6 else "iptables"
         return [
-            RuleGenerator.forward_reject(action, ip, direction, "tcp"),
-            RuleGenerator.forward_reject(action, ip, direction, "udp"),
-            RuleGenerator.forward_reject(action, ip, direction, "icmp"),
+            binary, "-t", table, action, chain, match_flag, address,
+            "-m", "comment", "--comment", COMMENT,
+            "-j", "MARK", "--set-mark", f"0x{mark:x}",
         ]
 
     @staticmethod
-    def forward_drop(action: str, ip: str, direction: str) -> str:
-        return (
-            f"{BIN_IPTABLES} -t filter {action} FORWARD "
-            f"{RuleGenerator._address_flag(direction)} {ip} -j DROP"
-        )
+    def tc_root_add(interface: str) -> List[str]:
+        return [
+            "tc", "qdisc", "add", "dev", interface, "root",
+            "handle", ROOT_HANDLE, "htb", "default", str(DEFAULT_CLASS_ID),
+        ]
 
     @staticmethod
-    def mark_rule(
-        action: str, table: str, chain: str, ip: str, mark: int, direction: str
-    ) -> str:
-        return (
-            f"{BIN_IPTABLES} -t {table} {action} {chain} "
-            f"{RuleGenerator._address_flag(direction)} {ip} -j MARK --set-mark {mark}"
-        )
+    def tc_root_del(interface: str) -> List[str]:
+        return ["tc", "qdisc", "del", "dev", interface, "root"]
 
     @staticmethod
-    def set_match_reject(
-        action: str, set_name: str, match_direction: str = "dst"
-    ) -> str:
-        return (
-            f"{BIN_IPTABLES} -t filter {action} FORWARD -m set --match-set {set_name} "
-            f"{match_direction} -j REJECT --reject-with icmp-port-unreachable"
-        )
+    def tc_default_class_add(
+        interface: str, class_id: int = DEFAULT_CLASS_ID, rate: str = "100gbit"
+    ) -> List[str]:
+        return [
+            "tc", "class", "add", "dev", interface, "parent", ROOT_HANDLE,
+            "classid", f"10:{class_id}", "htb", "rate", rate, "ceil", rate,
+        ]
 
     @staticmethod
-    def notrack_rule(action: str, mac_address: str) -> str:
-        return (
-            f"{BIN_IPTABLES} -t raw {action} PREROUTING -m mac --mac-source {mac_address} "
-            "-j CT --notrack"
-        )
+    def tc_class_add(interface: str, class_id: int, rate: str, burst_bytes: int) -> List[str]:
+        return [
+            "tc", "class", "add", "dev", interface, "parent", "10:0",
+            "classid", f"10:{class_id}", "htb",
+            "rate", rate, "ceil", rate, "burst", str(burst_bytes),
+        ]
 
     @staticmethod
-    def tc_class_add(interface: str, class_id: int, rate: str, burst: str) -> str:
-        return (
-            f"{BIN_TC} class add dev {interface} parent 1:0 classid 1:{class_id} "
-            f"htb rate {rate} burst {burst}"
-        )
+    def tc_class_del(interface: str, class_id: int) -> List[str]:
+        return [
+            "tc", "class", "del", "dev", interface, "parent", "10:0",
+            "classid", f"10:{class_id}",
+        ]
 
     @staticmethod
-    def tc_class_del(interface: str, class_id: int) -> str:
-        return f"{BIN_TC} class del dev {interface} parent 1:0 classid 1:{class_id}"
+    def filter_prio(limit_id: int, family: int = 4) -> int:
+        # tc rejects two protocols on one prio, so IPv6 gets its own prio band.
+        return limit_id + (IPV6_PRIO_OFFSET if family == 6 else 0)
 
     @staticmethod
-    def tc_filter_add(interface: str, prio: int, handle: int, flowid: int) -> str:
-        return (
-            f"{BIN_TC} filter add dev {interface} parent 1:0 protocol ip prio {prio} "
-            f"handle {handle} fw flowid 1:{flowid}"
-        )
+    def tc_filter_add(interface: str, limit_id: int, family: int) -> List[str]:
+        protocol = "ipv6" if family == 6 else "ip"
+        prio = RuleGenerator.filter_prio(limit_id, family)
+        return [
+            "tc", "filter", "add", "dev", interface, "parent", "10:0",
+            "protocol", protocol, "prio", str(prio),
+            "handle", f"{limit_id:x}", "fw", "flowid", f"10:{limit_id}",
+        ]
 
     @staticmethod
-    def tc_filter_del(interface: str, prio: int) -> str:
-        return f"{BIN_TC} filter del dev {interface} parent 1:0 prio {prio}"
+    def tc_filter_del(interface: str, limit_id: int, family: int = 4) -> List[str]:
+        prio = RuleGenerator.filter_prio(limit_id, family)
+        return ["tc", "filter", "del", "dev", interface, "parent", "10:0", "prio", str(prio)]
 
     @staticmethod
     def tc_netem_add(
-        interface: str,
-        parent: str,
-        handle: int,
-        delay_ms: int,
-        jitter_ms: int,
-        loss_pct: int = 0,
-    ) -> str:
-        cmd = (
-            f"{BIN_TC} qdisc add dev {interface} parent {parent} "
-            f"handle {handle}: netem delay {delay_ms}ms {jitter_ms}ms"
-        )
-        if loss_pct > 0:
-            cmd += f" loss {loss_pct}%"
-        return cmd
+        interface: str, class_id: int, delay_ms: int, jitter_ms: int, loss_pct: int
+    ) -> List[str]:
+        return [
+            "tc", "qdisc", "add", "dev", interface, "parent", f"10:{class_id}",
+            "handle", f"{1000 + class_id}:", "netem",
+            "delay", f"{delay_ms}ms", f"{jitter_ms}ms", "loss", f"{loss_pct}%",
+        ]
 
     @staticmethod
-    def tc_qdisc_root_add(interface: str) -> str:
-        return f"{BIN_TC} qdisc add dev {interface} root handle 1:0 htb"
-
-    @staticmethod
-    def tc_qdisc_root_del(interface: str) -> str:
-        return f"{BIN_TC} qdisc del dev {interface} root"
+    def tc_qdisc_del(interface: str, handle: str) -> List[str]:
+        return ["tc", "qdisc", "del", "dev", interface, "handle", handle]
