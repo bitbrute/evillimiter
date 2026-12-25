@@ -23,6 +23,8 @@ from evillimiter.networking.packet_parser import (
 )
 from evillimiter.networking.policy_model import HostAddress
 from evillimiter.networking.raw_socket_utils import icmpv6_checksum
+from evillimiter.networking import scan as scan_module
+from evillimiter.networking.scan import ICMPV6_ECHO_ID
 from evillimiter.networking.scan import HostScanner, ScanOptions, ScanProfile
 from tests.fakes import FakeCommandRunner, FakePacketBus
 
@@ -347,3 +349,56 @@ def test_interface_link_local_picks_fe80_and_ignores_missing_interface(monkeypat
 
     monkeypatch.setattr(netifaces, "ifaddresses", missing)
     assert utils.get_interface_link_local_ipv6(IFACE) is None
+
+
+def _forged_reply_frame(mac: str, src_ip: str, good_checksum: bool) -> PacketFrame:
+    good = _echo_reply_frame(mac, src_ip, ICMPV6_ECHO_ID, 1)
+    if good_checksum:
+        return good
+    body = bytearray(good.ipv6.payload)
+    body[2:4] = b"\x12\x34"  # wrong checksum
+    ip6 = IPv6Packet(
+        src_ip=src_ip,
+        dst_ip=LOCAL_LL,
+        next_header=ICMPV6,
+        payload_length=len(body),
+        payload=bytes(body),
+        src_ip_int=ip_int(src_ip),
+        dst_ip_int=ip_int(LOCAL_LL),
+    )
+    return PacketFrame(
+        timestamp=0.0,
+        interface=IFACE,
+        direction=LinkDirection.TO_LOCAL,
+        wire_len=good.wire_len,
+        ethernet=good.ethernet,
+        ipv6=ip6,
+    )
+
+
+def test_echo_reply_with_bad_checksum_is_not_recorded():
+    bus = FakePacketBus(IFACE, local_mac=LOCAL_MAC)
+    scanner, registry, _ = _make(bus)
+    scanner._v6_local = LOCAL_LL
+    scanner._v6_gateway = GATEWAY_LL
+    state = scan_module._ScanState()
+    handler = scanner._make_echo_handler(state)
+    handler(_forged_reply_frame("aa:00:00:00:00:66", "fe80::bad", good_checksum=False))
+    assert registry.get_by_mac("aa:00:00:00:00:66") is None
+    assert state.ipv6 == {}
+    handler(_forged_reply_frame("aa:00:00:00:00:66", "fe80::bad", good_checksum=True))
+    assert registry.get_by_mac("aa:00:00:00:00:66") is not None
+
+
+def test_registry_observe_error_is_logged(caplog):
+    class BrokenRegistry(HostRegistry):
+        def observe(self, obs):
+            raise ValueError("boom")
+
+    bus = FakePacketBus(IFACE, local_mac=LOCAL_MAC)
+    scanner, _, _ = _make(bus, registry=BrokenRegistry(clock=FakeClock()))
+    scanner._v6_local = LOCAL_LL
+    scanner._v6_gateway = GATEWAY_LL
+    with caplog.at_level("WARNING", logger="evillimiter.networking.scan"):
+        scanner._record_ipv6(scan_module._ScanState(), "aa:00:00:00:00:55", "fe80::5", 1.0)
+    assert any("boom" in r.getMessage() or r.exc_info for r in caplog.records)

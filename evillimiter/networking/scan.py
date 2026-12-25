@@ -13,6 +13,7 @@ Rules enforced here:
 from __future__ import annotations
 
 import ipaddress
+import logging
 import random
 import threading
 import time
@@ -27,9 +28,12 @@ from evillimiter.networking.packet_bus import PacketFrame, PacketKind
 from evillimiter.networking.packet_parser import ip_int
 from evillimiter.networking.policy_model import Direction, HostAddress
 from evillimiter.networking.raw_socket_utils import (
+    icmpv6_checksum,
     serialize_arp_packet,
     serialize_icmpv6_echo_request,
 )
+
+logger = logging.getLogger(__name__)
 
 BROADCAST_MAC = "ff:ff:ff:ff:ff:ff"
 IPV6_ALL_NODES = "ff02::1"
@@ -463,6 +467,9 @@ class HostScanner:
                 )
             )
         except (TypeError, ValueError):
+            logger.warning(
+                "ipv6 observe failed for %s %s", mac, address, exc_info=True
+            )
             return
 
     def _make_ndp_handler(self, state: _ScanState) -> Callable[[PacketFrame], None]:
@@ -486,6 +493,9 @@ class HostScanner:
                 return
             ident = int.from_bytes(body[4:6], "big")
             if ident != ICMPV6_ECHO_ID or ip6.dst_ip != self._v6_local:
+                return
+            # a valid reply sums to zero over pseudo-header + body (RFC 4443)
+            if icmpv6_checksum(ip6.src_ip, ip6.dst_ip, body) != 0:
                 return
             self._record_ipv6(
                 state, frame.ethernet.src_mac, ip6.src_ip, self._clock()
