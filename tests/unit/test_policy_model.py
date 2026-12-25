@@ -354,3 +354,13 @@ def test_policy_spec_quota_only_for_limit_and_positive():
         PolicySpec(PolicyKind.LIMIT, rate=BitRate(1000), quota_bytes=1.5)
     with pytest.raises(ValueError):
         PolicySpec(PolicyKind.LIMIT, rate=BitRate(1000), quota_bytes=True)
+
+
+def test_bitrate_equality_and_hash():
+    assert BitRate(5) == BitRate(5)
+    assert BitRate(5) != BitRate(6)
+    assert (BitRate(5) == 5) is False
+    assert (BitRate(5) != 5) is True
+    assert hash(BitRate(5)) == hash(BitRate(5))
+    assert len({BitRate(5), BitRate(5)}) == 1
+    assert {BitRate(7): "x"}[BitRate(7)] == "x"
