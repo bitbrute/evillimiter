@@ -4,7 +4,7 @@ import netifaces
 from scapy.all import ARP, Ether, srp1  # pylint: disable=no-name-in-module
 
 import evillimiter.console.shell as shell
-from evillimiter.common.globals import BIN_TC, BIN_IPTABLES, BIN_SYSCTL, IP_FORWARD_LOC
+from evillimiter.common.globals import IP_FORWARD_LOC
 from evillimiter.networking.rule_generator import RuleGenerator
 
 
@@ -121,7 +121,7 @@ def flush_network_settings(interface):
     and host routing chains remain untouched.
     """
     # Delete the root qdisc for the given interface only.
-    shell.execute_suppressed(RuleGenerator.tc_qdisc_root_del(interface))
+    shell.execute_suppressed(RuleGenerator.tc_root_del(interface))
 
 
 def validate_ip_address(ip):
@@ -136,22 +136,22 @@ def create_qdisc_root(interface):
     """
     Creates a root htb qdisc in traffic control for a given interface
     """
-    return shell.execute_suppressed(RuleGenerator.tc_qdisc_root_add(interface)) == 0
+    return shell.execute_suppressed(RuleGenerator.tc_root_add(interface)) == 0
 
 
 def delete_qdisc_root(interface):
-    return shell.execute_suppressed(RuleGenerator.tc_qdisc_root_del(interface))
+    return shell.execute_suppressed(RuleGenerator.tc_root_del(interface))
 
 
 def enable_ip_forwarding():
     return (
-        shell.execute_suppressed("{} -w {}=1".format(BIN_SYSCTL, IP_FORWARD_LOC)) == 0
+        shell.execute_suppressed(["sysctl", "-w", "{}=1".format(IP_FORWARD_LOC)]) == 0
     )
 
 
 def disable_ip_forwarding():
     return (
-        shell.execute_suppressed("{} -w {}=0".format(BIN_SYSCTL, IP_FORWARD_LOC)) == 0
+        shell.execute_suppressed(["sysctl", "-w", "{}=0".format(IP_FORWARD_LOC)]) == 0
     )
 
 

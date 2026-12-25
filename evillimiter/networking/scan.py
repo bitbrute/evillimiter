@@ -219,7 +219,9 @@ class HostScanner:
                     and self._enricher is not None
                     and not stats.cancelled
                 ):
-                    self._enricher.probe_netbios(self._hosts_for(state, network))
+                    self._enricher.probe_netbios(
+                    self._hosts_for(state, network), cancel=cancel
+                )
         finally:
             arp_sub.cancel()
             for sub in ipv6_subs:

@@ -111,7 +111,7 @@ class RecordingEnricher:
     def __init__(self) -> None:
         self.netbios_calls = 0
 
-    def probe_netbios(self, hosts, timeout: float = 1.0) -> None:
+    def probe_netbios(self, hosts, timeout: float = 1.0, cancel=None) -> None:
         self.netbios_calls += 1
 
 
@@ -462,3 +462,24 @@ def test_netbios_probe_skipped_when_cancelled():
     )
     assert result.stats.cancelled is True
     assert enricher.netbios_calls == 0
+
+def test_cancel_passed_into_netbios_probe():
+    """Scanner must forward its cancel event to enricher.probe_netbios."""
+    replies = {"10.0.0.3": "aa:00:00:00:00:03"}
+    bus = ReplyingBus(replies)
+
+    cancel = threading.Event()
+    seen = []
+
+    class CancelRecordingEnricher(RecordingEnricher):
+        def probe_netbios(self, hosts, timeout=1.0, cancel=None):
+            seen.append(cancel)
+            super().probe_netbios(hosts, timeout=timeout, cancel=cancel)
+
+    scanner, _, _ = make_scanner(bus, enricher=CancelRecordingEnricher())
+    result = scanner.scan(
+        ScanOptions(iprange="10.0.0.0/29", fingerprint=True), cancel=cancel
+    )
+    assert seen, "probe_netbios was never called"
+    for event in seen:
+        assert event is cancel, "scanner must pass its cancel event to probe_netbios"

@@ -333,7 +333,8 @@ class HostEnricher:
 
     # NetBIOS ------------------------------------------------------------------
 
-    def probe_netbios(self, hosts: Sequence[Host], timeout: float = 1.0) -> None:
+    def probe_netbios(self, hosts: Sequence[Host], timeout: float = 1.0,
+                      cancel: Optional[threading.Event] = None) -> None:
         if not self._active:
             return
         targets = [
@@ -363,6 +364,8 @@ class HostEnricher:
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
         for future in done:
+            if cancel is not None and cancel.is_set():
+                break
             mac, ip = futures[future]
             try:
                 name = future.result()

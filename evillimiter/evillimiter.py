@@ -1,10 +1,16 @@
+"""evillimiter main entry point.
+
+Parses CLI arguments, resolves network topology, runs preflight checks,
+performs startup recovery (--flush via NetworkJanitor hook when available),
+and launches the interactive menu bound to a NetworkRuntime.
+"""
 import re
 import os
 import os.path
 import argparse
 import platform
 import collections
-from importlib.metadata import version as get_package_version
+from importlib.metadata import version as get_package_version  # noqa: F401
 
 # ============================================================================
 # Suppress Scapy and Python warnings BEFORE importing local modules
@@ -38,7 +44,6 @@ from evillimiter.menus.main_menu import MainMenu
 from evillimiter.console.banner import get_main_banner
 from evillimiter.console.io import IO
 from evillimiter.networking.cleanup import initialize_cleanup, get_cleanup_manager
-
 
 InitialArguments = collections.namedtuple(
     "InitialArguments", "interface, gateway_ip, netmask, gateway_mac, attacker_ip"
@@ -114,13 +119,35 @@ def parse_arguments():
         "-f",
         "--flush",
         action="store_true",
-        help="flush current iptables (firewall) and tc (traffic control) settings.",
+        help="flush tool-owned iptables/tc state and exit.",
     )
     parser.add_argument(
         "--colorless", action="store_true", help="disable colored output."
     )
 
     return parser.parse_args()
+
+
+def _run_janitor_flush(interface: str) -> None:
+    """Call NetworkJanitor.flush if the module exists; no-op otherwise."""
+    try:
+        from evillimiter.networking.janitor import NetworkJanitor
+    except ImportError:
+        # Task 22 not yet merged; fall back to legacy flush
+        netutils.flush_network_settings(interface)
+        return
+    janitor = NetworkJanitor(interface)
+    janitor.flush()
+
+
+def _startup_recovery(runtime) -> None:
+    """Run janitor startup recovery if available."""
+    try:
+        from evillimiter.networking.janitor import NetworkJanitor
+    except ImportError:
+        return
+    janitor = NetworkJanitor(runtime.interface)
+    janitor.recover()
 
 
 def process_arguments(args):
@@ -207,9 +234,10 @@ def process_arguments(args):
     )
 
     if args.flush:
-        netutils.flush_network_settings(interface)
+        _run_janitor_flush(interface)
         IO.spacer()
         IO.ok("flushed network settings")
+        return
 
     return InitialArguments(
         interface=interface,
@@ -220,9 +248,59 @@ def process_arguments(args):
     )
 
 
+def apply_arguments(args):
+    """
+    Runs preflight checks and startup recovery for the resolved topology.
+    Returns the InitialArguments tuple on success, or None on failure.
+    """
+    if not isinstance(args, InitialArguments):
+        # args came from parse_arguments; resolve topology first
+        args = process_arguments(args)
+        if args is None:
+            return None
+
+    from evillimiter.networking.runtime import NetworkRuntime
+
+    try:
+        runtime = NetworkRuntime.create(
+            args.interface,
+            args.gateway_ip,
+            args.gateway_mac,
+            args.attacker_ip,
+        )
+    except Exception as exc:
+        IO.error("failed to build network runtime: {}".format(exc))
+        return None
+
+    # Run preflight before startup recovery
+    report = runtime.preflight()
+    if not report.ok:
+        for msg in report.messages:
+            IO.warning(msg)
+        IO.error(
+            "preflight failed: missing tools: {}".format(
+                ", ".join(report.missing_tools)
+            )
+        )
+        return None
+
+    # Startup recovery via janitor (no-op if module absent)
+    _startup_recovery(runtime)
+
+    # Stash the runtime on the args tuple so run() can wire it into MainMenu
+    args = args._replace(runtime=runtime) if hasattr(args, "_replace") else args
+    # InitialArguments is a namedtuple; rebuild with runtime
+    extended = collections.namedtuple(
+        "InitialArguments",
+        InitialArguments._fields + ("runtime", "flush"),
+    )(*args, runtime, False)
+    return extended
+
+
 def initialize(interface):
     """
-    Sets up requirements, e.g. IP-Forwarding, 3rd party applications
+    Sets up requirements, e.g. IP-Forwarding.
+    Preflight is handled by apply_arguments; this only performs kernel setup.
     """
     if not netutils.create_qdisc_root(interface):
         IO.spacer()
@@ -272,30 +350,39 @@ def run():
         IO.error("run as root.")
         return
 
-    args = process_arguments(args)
-
-    if args is None:
+    # Resolve topology and run preflight + recovery
+    resolved = apply_arguments(args)
+    if resolved is None:
         return
+
+    # --flush path: process_arguments returned None after flush; exit cleanly
+    # (apply_arguments returns None only on failure; --flush early-returns None
+    #  from process_arguments, so check flush flag explicitly)
+    if args.flush:
+        return
+
+    # Build the menu, injecting the runtime from apply_arguments when available
+    runtime = getattr(resolved, "runtime", None)
 
     # ========== Initialize Bulletproof Cleanup Manager FIRST ==========
     # This ensures network safety even if the application crashes
     cleanup_mgr = None
     try:
         IO.spacer()
-        cleanup_mgr = initialize_cleanup(args.interface, verbose=True)
+        cleanup_mgr = initialize_cleanup(resolved.interface, verbose=True)
         IO.spacer()
-        # ===================================================================
 
-        if initialize(args.interface):
+        if initialize(resolved.interface):
             IO.spacer()
             menu = MainMenu(
                 version,
-                args.interface,
-                args.gateway_ip,
-                args.gateway_mac,
-                args.netmask,
+                resolved.interface,
+                resolved.gateway_ip,
+                resolved.gateway_mac,
+                resolved.netmask,
                 cleanup_mgr,
-                args.attacker_ip,
+                resolved.attacker_ip,
+                runtime=runtime,
             )
             menu.start()
     finally:

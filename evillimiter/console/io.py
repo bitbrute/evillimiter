@@ -97,9 +97,8 @@ class IO(object):
         """
         Clears the terminal screen
         """
-        from . import shell
-
-        shell.execute("clear")
+        import subprocess
+        subprocess.call(["clear"])
 
     @staticmethod
     def _remove_colors(text):

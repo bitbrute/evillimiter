@@ -1,9 +1,8 @@
-import evillimiter.console.shell_optimized as shell
+"""Global constants for evillimiter."""
+import shutil
 
-BROADCAST = 'ff:ff:ff:ff:ff:ff'
-
-BIN_TC = shell.locate_bin('tc')
-BIN_IPTABLES = shell.locate_bin('iptables')
-BIN_SYSCTL = shell.locate_bin('sysctl')
-
-IP_FORWARD_LOC = 'net.ipv4.ip_forward'
+BROADCAST = "ff:ff:ff:ff:ff:ff"
+BIN_TC = shutil.which("tc")
+BIN_IPTABLES = shutil.which("iptables")
+BIN_SYSCTL = shutil.which("sysctl")
+IP_FORWARD_LOC = "net.ipv4.ip_forward"
