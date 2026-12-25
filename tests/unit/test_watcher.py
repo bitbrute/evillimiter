@@ -346,3 +346,27 @@ def test_module_does_not_import_scapy():
     source = inspect.getsource(watch)
     assert "scapy" not in source
     assert not hasattr(watch, "sniff")
+
+
+def test_stop_mid_batch_skips_remaining_probes(env):
+    clock, bus, registry, scanner = env
+    hosts = [
+        observe(registry, f"aa:bb:cc:00:01:{index:02x}", [f"192.168.1.{100 + index}"])
+        for index in range(3)
+    ]
+    watcher = make_watcher(env)
+    for host in hosts:
+        watcher.add(host)
+    watcher.start()
+
+    class StopOnFirstProbe(FakeScanner):
+        def probe_host(self, host, timeout=1.0):
+            self.probes.append(host.mac)
+            watcher.stop()  # stop lands while the batch is still in flight
+            return False
+
+    watcher._scanner = StopOnFirstProbe()
+    bus.tick()
+    settle(watcher)
+
+    assert len(watcher._scanner.probes) == 1

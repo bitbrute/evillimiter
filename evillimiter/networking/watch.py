@@ -251,6 +251,9 @@ class HostWatcher:
 
     def _run_probes(self, hosts) -> None:
         for host in hosts:
+            with self._lock:
+                if not self._started:
+                    return
             try:
                 answered = bool(self._scanner.probe_host(host))
             except Exception:
