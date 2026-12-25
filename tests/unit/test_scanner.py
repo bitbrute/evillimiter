@@ -441,13 +441,13 @@ def test_gateway_and_attacker_arp_never_reach_registry():
     assert registry.get_by_mac("00:aa:bb:cc:dd:01") is None
 
 
-def test_include_ipv6_defaults_false_and_true_raises_explicitly():
+def test_include_ipv6_defaults_false_and_true_no_longer_raises():
     assert ScanOptions().include_ipv6 is False
     bus = ReplyingBus()
     scanner, _, _ = make_scanner(bus)
-    with pytest.raises(ScanError, match="Task 16"):
-        scanner.scan(ScanOptions(iprange="10.0.0.0/29", include_ipv6=True))
-    assert bus.sent == []
+    result = scanner.scan(ScanOptions(iprange="10.0.0.0/29", include_ipv6=True,
+                                      fingerprint=False))
+    assert result.stats.candidates > 0
 
 
 def test_netbios_probe_skipped_when_cancelled():
