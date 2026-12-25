@@ -260,7 +260,13 @@ def test_update_host_restores_old_mapping_and_poisons_new_addresses():
         spoofer.update_host(host, old_primary_ip="192.168.1.10", old_ipv6_addresses=())
 
         frames = sender.frames[before:]
-        assert_attacker_eth_src(frames[:3])
+        # stale old-IP restore: one ARP frame, sent RESTORE_REPEATS (3) times,
+        # followed by the new poison burst
+        restore = frames[:3]
+        assert len(restore) == 3, "update_host must emit stale-IP restore frames"
+        for frame in restore:
+            assert eth_src(frame) == LOCAL, "every restore frame must use attacker Ethernet source"
+        assert all(arp_of(f).sender_ip == "192.168.1.10" for f in restore)
         arps = [arp_of(f) for f in frames]
         arps = [a for a in arps if a is not None]
         old_restore = [a for a in arps if a.sender_ip == "192.168.1.10"]
