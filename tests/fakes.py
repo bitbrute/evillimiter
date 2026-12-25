@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from collections import deque
 from typing import Callable, Optional, Sequence
 
@@ -9,13 +8,7 @@ from evillimiter.networking.errors import CommandError, CommandResult
 
 
 class FakeCommandRunner:
-    def __init__(
-        self,
-        dry_run: bool = False,
-        euid_getter: Callable[[], int] = os.geteuid,
-    ) -> None:
-        self.dry_run = dry_run
-        self._euid_getter = euid_getter
+    def __init__(self) -> None:
         self.calls: list[RecordedCall] = []
         self._queued_results: deque[CommandResult] = deque()
         self._failures: list[

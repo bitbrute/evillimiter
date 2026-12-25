@@ -1,4 +1,7 @@
+import os
 import sys
+import time
+from pathlib import Path
 
 import pytest
 
@@ -94,6 +97,78 @@ def test_timeout_returns_124():
 
     assert result.returncode == 124
     assert not result.ok
+
+
+def _exited_or_zombie(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return True
+    state = stat.rsplit(")", 1)[1].split()[0]
+    return state == "Z"
+
+
+def test_timeout_kills_process_group_and_returns_promptly(tmp_path):
+    pid_file = tmp_path / "child.pid"
+    parent_script = (
+        "import subprocess, sys, time\n"
+        f"child = subprocess.Popen([{sys.executable!r}, '-c', "
+        "'import time; time.sleep(30)'])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    runner = CommandRunner(euid_getter=lambda: 0)
+
+    started = time.monotonic()
+    result = runner.run(
+        [sys.executable, "-u", "-c", parent_script],
+        root=False,
+        timeout=0.5,
+    )
+    elapsed = time.monotonic() - started
+
+    assert result.returncode == 124
+    assert not result.ok
+    assert "ready" in result.stdout
+    assert elapsed < 3.0
+
+    child_pid = int(pid_file.read_text())
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        if _exited_or_zombie(child_pid):
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail(f"child process {child_pid} survived timeout")
+
+
+def test_spawn_missing_binary_returns_127(tmp_path):
+    runner = CommandRunner(euid_getter=lambda: 0)
+    missing = str(tmp_path / "does-not-exist")
+
+    result = runner.run([missing], root=False)
+
+    assert result.returncode == 127
+    assert not result.ok
+    assert missing in result.stderr
+
+    with pytest.raises(CommandError) as exc_info:
+        runner.run([missing], root=False, check=True)
+    assert exc_info.value.result.returncode == 127
+
+
+def test_spawn_permission_error_returns_126(tmp_path):
+    non_executable = tmp_path / "not-executable"
+    non_executable.write_text("#!/bin/sh\n")
+    non_executable.chmod(0o644)
+    runner = CommandRunner(euid_getter=lambda: 0)
+
+    result = runner.run([str(non_executable)], root=False)
+
+    assert result.returncode == 126
+    assert not result.ok
+    assert str(non_executable) in result.stderr
 
 
 def test_check_raises_command_error_with_result():
