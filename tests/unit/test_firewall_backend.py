@@ -17,6 +17,8 @@ from tests.fakes import FakeCommandRunner
 
 OK = CommandResult(0, "", "")
 FAIL = CommandResult(1, "", "boom")
+ABSENT_RULE = CommandResult(1, "", "iptables: Bad rule (does not exist).")
+ABSENT_SET = CommandResult(1, "", "ipset v7.x: The set with the given name does not exist")
 OUT4 = "evillimiter_v2_block_out"
 IN4 = "evillimiter_v2_block_in"
 OUT6 = "evillimiter_v2_block6_out"
@@ -72,7 +74,7 @@ def test_membership_change_rejects_injected_text():
 
 def test_ensure_rules_creates_sets_then_checks_then_appends():
     runner = FakeCommandRunner()
-    runner.fail_on(lambda c: c.argv[:2] in (("iptables", "-C"), ("ip6tables", "-C")), FAIL)
+    runner.fail_on(lambda c: c.argv[:2] in (("iptables", "-C"), ("ip6tables", "-C")), ABSENT_RULE)
     IpSetFirewallBackend(runner).ensure_rules()
     argvs = _argvs(runner)
     assert argvs[0] == ("ipset", "create", OUT4, "hash:ip", "family", "inet", "-exist")
@@ -99,7 +101,7 @@ def test_ensure_rules_second_call_is_idempotent():
 
 def test_ensure_rules_failure_rolls_back_added_rules_and_raises():
     runner = FakeCommandRunner()
-    runner.fail_on(lambda c: c.argv[1] == "-C", FAIL)
+    runner.fail_on(lambda c: c.argv[1] == "-C", ABSENT_RULE)
     runner.fail_on(lambda c: c.argv[:2] == ("ip6tables", "-A"), FAIL)
     with pytest.raises(PolicyApplyError):
         IpSetFirewallBackend(runner).ensure_rules()
@@ -266,3 +268,105 @@ def test_sequential_ipv6_uses_ip6tables_and_dst():
 def test_make_firewall_backend_raises_without_iptables():
     with pytest.raises(PreflightError):
         make_firewall_backend(FakeCommandRunner(), which=_which({"ipset"}))
+
+
+# ---- fix round 1 ----------------------------------------------------------
+
+def test_ipset_family_mismatch_rejected_before_commands():
+    with pytest.raises(ValueError):
+        MembershipChange(OUT4, "2001:db8::10", True)
+    with pytest.raises(ValueError):
+        MembershipChange(OUT6, "192.168.1.10", True)
+
+
+def test_preflight_missing_ip6tables_is_clear_failure():
+    pre = IpSetFirewallBackend(FakeCommandRunner(), which=_which({"iptables", "ipset"})).preflight()
+    assert pre.missing == ("ip6tables",)
+    assert pre.ipv6_ok is False
+    with pytest.raises(PreflightError, match="ip6tables"):
+        make_firewall_backend(FakeCommandRunner(), which=_which({"iptables", "ipset"}))
+
+
+def test_ensure_rules_ipset_create_failure_raises_before_rules():
+    runner = FakeCommandRunner()
+    runner.fail_on(lambda c: c.argv[:2] == ("ipset", "create"), FAIL)
+    with pytest.raises(PolicyApplyError, match="creating ipset"):
+        IpSetFirewallBackend(runner).ensure_rules()
+    assert not [a for a in _argvs(runner) if a[0] in ("iptables", "ip6tables")]
+
+
+def test_remove_owned_rules_other_check_error_raises():
+    runner = FakeCommandRunner()
+    runner.fail_on(lambda c: c.argv[1] == "-C", FAIL)  # not "does not exist"
+    with pytest.raises(PolicyApplyError):
+        IpSetFirewallBackend(runner).remove_owned_rules()
+    assert not [a for a in _argvs(runner) if a[1] == "-D"]
+
+
+def test_remove_owned_rules_delete_failure_raises():
+    runner = FakeCommandRunner()
+    runner.fail_on(lambda c: c.argv[1] == "-D", FAIL)
+    with pytest.raises(PolicyApplyError, match="removing"):
+        IpSetFirewallBackend(runner).remove_owned_rules()
+
+
+def test_destroy_owned_sets_real_failure_raises():
+    runner = FakeCommandRunner()
+    runner.fail_on(lambda c: c.argv[:2] == ("ipset", "destroy"), FAIL)
+    with pytest.raises(PolicyApplyError, match="destroying"):
+        IpSetFirewallBackend(runner).destroy_owned_sets()
+
+
+def test_destroy_owned_sets_absent_set_is_success():
+    runner = FakeCommandRunner()
+    runner.fail_on(lambda c: c.argv[:2] == ("ipset", "destroy"), ABSENT_SET)
+    IpSetFirewallBackend(runner).destroy_owned_sets()
+    assert len([a for a in _argvs(runner) if a[:2] == ("ipset", "destroy")]) == 4
+
+
+def test_undo_failure_raises_partial_rollback_not_clean():
+    runner = FakeCommandRunner()
+    # 10 succeeds, 20 fails; undo of 10 (-D) also fails
+    runner.fail_on(lambda c: "192.168.1.20" in c.argv and c.argv[1] == "-I", FAIL)
+    runner.fail_on(lambda c: "192.168.1.10" in c.argv and c.argv[1] == "-D", FAIL)
+    backend = SequentialFirewallBackend(runner)
+    with pytest.raises(PolicyApplyError, match="partial rollback") as info:
+        backend.apply_membership([
+            MembershipChange(OUT4, "192.168.1.10", True),
+            MembershipChange(OUT4, "192.168.1.20", True),
+        ])
+    assert "rolled back" not in str(info.value)
+
+
+def test_sequential_removal_branch_rollback_reinserts_rule():
+    runner = FakeCommandRunner()
+    backend = SequentialFirewallBackend(runner)
+    backend.apply_membership([MembershipChange(OUT4, "192.168.1.10", True)])
+    runner.calls.clear()
+    runner.fail_on(lambda c: "192.168.1.20" in c.argv and c.argv[1] == "-I", FAIL)
+    # removal of .10 succeeds, add of .20 fails -> .10 must be re-inserted
+    with pytest.raises(PolicyApplyError, match="rolled back"):
+        backend.apply_membership([
+            MembershipChange(OUT4, "192.168.1.10", False),
+            MembershipChange(OUT4, "192.168.1.20", True),
+        ])
+    argvs = _argvs(runner)
+    assert argvs[0][1] == "-D" and "192.168.1.10" in argvs[0]
+    assert argvs[-1][1] == "-I" and "192.168.1.10" in argvs[-1]
+    assert [r[-1] for r in backend.list_owned_rules()] == ["REJECT"]
+    assert "192.168.1.10" in backend.list_owned_rules()[0]
+
+
+def test_sequential_removal_failure_undoes_prior_adds():
+    runner = FakeCommandRunner()
+    backend = SequentialFirewallBackend(runner)
+    backend.apply_membership([MembershipChange(OUT4, "192.168.1.10", True)])
+    runner.calls.clear()
+    runner.fail_on(lambda c: "192.168.1.10" in c.argv and c.argv[1] == "-D", FAIL)
+    with pytest.raises(PolicyApplyError):
+        backend.apply_membership([
+            MembershipChange(OUT4, "192.168.1.20", True),
+            MembershipChange(OUT4, "192.168.1.10", False),
+        ])
+    argvs = _argvs(runner)
+    assert argvs[-1][1] == "-D" and "192.168.1.20" in argvs[-1]

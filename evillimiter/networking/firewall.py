@@ -18,7 +18,10 @@ from evillimiter.networking.policy_model import Direction
 
 COMMENT = "evillimiter-v2"
 CHAIN = "FORWARD"
-_SET_NAME_RE = re.compile(r"^evillimiter_v2_block6?_(in|out)$")
+_SET_NAME_RE = re.compile(r"^evillimiter_v2_block(6?)_(in|out)$")
+# -C/-D on a missing rule and ipset destroy on a missing set: exact wording.
+_RULE_ABSENT_MARK = "does not exist"
+_SET_ABSENT_MARK = "The set with the given name does not exist"
 _REJECT_TCP = ("-p", "tcp", "-m", "comment", "--comment", COMMENT, "-j", "REJECT", "--reject-with", "tcp-reset")
 _REJECT_ANY = ("-m", "comment", "--comment", COMMENT, "-j", "REJECT")
 _REQUIRED_BINARIES = ("iptables", "ip6tables", "ipset")
@@ -45,9 +48,14 @@ class MembershipChange:
         if not isinstance(self.set_name, str) or not _SET_NAME_RE.match(self.set_name):
             raise ValueError(f"not an owned set name: {self.set_name!r}")
         try:
-            ipaddress.ip_address(self.address)
+            parsed = ipaddress.ip_address(self.address)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"invalid IP address: {self.address!r}") from exc
+        set_family = 6 if _SET_NAME_RE.match(self.set_name).group(1) else 4
+        if parsed.version != set_family:
+            raise ValueError(
+                f"address {self.address!r} is IPv{parsed.version}, set {self.set_name!r} is IPv{set_family}"
+            )
         if not isinstance(self.add, bool):
             raise ValueError("add must be bool")
 
@@ -103,6 +111,18 @@ class FirewallBackend(abc.ABC):
         detail = result.stderr.strip() or result.stdout.strip()
         message = f"{what} failed (exit {result.returncode})"
         return PolicyApplyError(f"{message}: {detail}" if detail else message)
+
+    def _rolled_back(self, what: str, result: CommandResult, undo_failures: list[str]) -> PolicyApplyError:
+        if undo_failures:
+            return PolicyApplyError(
+                f"{what}; partial rollback, state may have diverged from policy: "
+                + "; ".join(undo_failures)
+            )
+        return self._fail(f"{what}; rolled back", result)
+
+
+def _rule_absent(result: CommandResult) -> bool:
+    return not result.ok and _RULE_ABSENT_MARK in (result.stderr or "")
 
 
 def _family_binary(family: int) -> str:
@@ -170,6 +190,8 @@ class IpSetFirewallBackend(FirewallBackend):
             check = self._run((binary, "-C", CHAIN, *match))
             if check.ok:
                 continue
+            if not _rule_absent(check):
+                raise self._fail(f"checking {binary} rule", check)
             result = self._run((binary, "-A", CHAIN, *match))
             if not result.ok:
                 for done in reversed(added):
@@ -180,8 +202,11 @@ class IpSetFirewallBackend(FirewallBackend):
     def remove_owned_rules(self) -> None:
         for spec in self._specs():
             binary, match = spec[0], spec[1:]
-            if not self._run((binary, "-C", CHAIN, *match)).ok:
-                continue
+            check = self._run((binary, "-C", CHAIN, *match))
+            if not check.ok:
+                if _rule_absent(check):
+                    continue
+                raise self._fail(f"checking {binary} rule", check)
             result = self._run((binary, "-D", CHAIN, *match))
             if not result.ok:
                 raise self._fail(f"removing {binary} rule", result)
@@ -189,7 +214,7 @@ class IpSetFirewallBackend(FirewallBackend):
     def destroy_owned_sets(self) -> None:
         for set_name in self._names.all():
             result = self._run(("ipset", "destroy", set_name))
-            if not result.ok and "does not exist" not in (result.stderr or ""):
+            if not result.ok and _SET_ABSENT_MARK not in (result.stderr or ""):
                 raise self._fail(f"destroying ipset {set_name}", result)
 
     def snapshot(self, sets: Iterable[str]) -> dict[str, frozenset[str]]:
@@ -271,25 +296,34 @@ class SequentialFirewallBackend(FirewallBackend):
             if change.add and not tracked:
                 result = self._run((rule[0], "-I", *rule[1:]))
                 if not result.ok:
-                    self._undo(done)
-                    raise self._fail(f"adding {rule[0]} rule (rolled back)", result)
+                    failures = self._undo(done)
+                    raise self._rolled_back(f"adding {rule[0]} rule", result, failures)
                 self._tracked.append(rule)
                 done.append((True, rule))
             elif not change.add and tracked:
                 result = self._run((rule[0], "-D", *rule[1:]))
                 if not result.ok:
-                    self._undo(done)
-                    raise self._fail(f"removing {rule[0]} rule (rolled back)", result)
+                    failures = self._undo(done)
+                    raise self._rolled_back(f"removing {rule[0]} rule", result, failures)
                 self._tracked.remove(rule)
                 done.append((False, rule))
 
-    def _undo(self, done: list[tuple[bool, tuple[str, ...]]]) -> None:
+    def _undo(self, done: list[tuple[bool, tuple[str, ...]]]) -> list[str]:
+        failures: list[str] = []
         for was_added, rule in reversed(done):
             if was_added:
-                if self._run((rule[0], "-D", *rule[1:])).ok:
+                inverse = (rule[0], "-D", *rule[1:])
+                ok = self._run(inverse).ok
+                if ok:
                     self._tracked.remove(rule)
-            elif self._run((rule[0], "-I", *rule[1:])).ok:
-                self._tracked.append(rule)
+            else:
+                inverse = (rule[0], "-I", *rule[1:])
+                ok = self._run(inverse).ok
+                if ok:
+                    self._tracked.append(rule)
+            if not ok:
+                failures.append(f"could not undo {' '.join(inverse)}")
+        return failures
 
     def remove_owned_rules(self) -> None:
         for rule in list(self._tracked):
@@ -313,8 +347,8 @@ def make_firewall_backend(
     which: Callable[[str], Optional[str]] = shutil.which,
 ) -> FirewallBackend:
     pre = IpSetFirewallBackend(runner, which=which).preflight()
-    if "iptables" in pre.missing:
-        raise PreflightError("iptables is required for the firewall backend")
+    if "iptables" in pre.missing or "ip6tables" in pre.missing:
+        raise PreflightError(f"missing required binaries: {', '.join(pre.missing)}")
     if pre.ipset_ok:
         return IpSetFirewallBackend(runner, which=which)
     return SequentialFirewallBackend(runner, which=which)
