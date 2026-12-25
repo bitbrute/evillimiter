@@ -644,3 +644,35 @@ def test_tracked_host_address_change_updates_spoofer_and_monitor(h):
     names = h.names()
     assert names.count("spoofer.update_host") == 1
     assert names.count("monitor.replace_addresses") == 1
+
+
+# -- follow-up N1/N2 -----------------------------------------------------------
+
+
+def test_monitor_remove_failure_still_removes_tracker_and_membership():
+    harness = _harness_with_tracker().start()
+    try:
+        host = make_host()
+        harness.controller.apply_effective(host, Direction.BOTH, BLOCK)
+        harness.clear_log()
+        harness.monitor._fail = {"remove"}
+        with pytest.raises(RuntimeError, match="monitor.remove failed"):
+            harness.controller.free(host, Direction.BOTH)
+        names = harness.names()
+        assert "monitor.remove" in names
+        assert "tracker.remove_host" in names
+        assert host.mac not in harness.controller._monitored
+    finally:
+        harness.monitor._fail = set()
+        harness.controller.shutdown()
+
+
+def test_failed_start_leaves_controller_closed_and_retry_raises():
+    harness = Harness()
+    harness.monitor.start = lambda: (_ for _ in ()).throw(RuntimeError("monitor boom"))
+    with pytest.raises(RuntimeError, match="monitor boom"):
+        harness.controller.start()
+    with pytest.raises(RuntimeError, match="shut down"):
+        harness.controller.start()
+    harness.controller.shutdown()
+    assert harness.names().count("bus.stop") == 1

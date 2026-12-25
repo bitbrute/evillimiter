@@ -97,6 +97,7 @@ class HostController:
         self._thread: Optional[threading.Thread] = None
         self._started = False
         self._closed = False
+        self._shut_down = False
         self._provider: Optional[PolicyProvider] = None
         self._listener = None
         # macs currently held by the spoofer (policy-only membership)
@@ -121,8 +122,10 @@ class HostController:
         except BaseException:
             for comp in reversed(started):
                 self._guard(f"rollback stop {type(comp).__name__}", comp.stop)
+            # Failed start is terminal: a later start() raises, shutdown() still
+            # runs the bus/limiter cleanup once.
             with self._lock:
-                self._started = False
+                self._closed = True
             raise
         self._thread = threading.Thread(
             target=self._run, name="HostController-Worker", daemon=True
@@ -132,8 +135,9 @@ class HostController:
 
     def shutdown(self) -> None:
         with self._lock:
-            if self._closed:
+            if self._shut_down:
                 return
+            self._shut_down = True
             self._closed = True
             thread = self._thread
         errors: list[str] = []
@@ -370,9 +374,16 @@ class HostController:
     def _drop_monitor(self, host: Host) -> None:
         if host.mac not in self._monitored:
             return
-        self._monitor.remove(host)
-        self._tracker.remove_host(host)
+        errors: list[Exception] = []
+        for fn in (lambda: self._monitor.remove(host), lambda: self._tracker.remove_host(host)):
+            try:
+                fn()
+            except Exception as exc:
+                logger.exception("[HostController] monitor drop step failed for %s", host.mac)
+                errors.append(exc)
         self._monitored.pop(host.mac, None)
+        if errors:
+            raise errors[0]
 
     def _on_ip_change(self, host: Host, old_ip: str, new_ip: str) -> None:
         # Bus-thread callback: observation only, no kernel or component calls.
