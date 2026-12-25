@@ -497,3 +497,150 @@ def test_enqueue_after_shutdown_is_dropped_not_raised():
     harness = Harness().start()
     harness.controller.shutdown()
     harness.controller.enqueue(lambda: None)  # must not raise
+
+
+# -- review fix round 1 --------------------------------------------------------
+
+
+class CapturingTracker(FakeComponent):
+    """Tracker fake that keeps the callback so tests can invoke it directly."""
+
+    def __init__(self, log):
+        super().__init__(log, "tracker")
+        self.callbacks = {}
+
+    def add_host(self, host, callback):
+        self._log.add("tracker.add_host", host.mac)
+        self.callbacks[host.mac] = callback
+
+
+def _harness_with_tracker():
+    harness = Harness()
+    harness.tracker = CapturingTracker(harness.log)
+    harness.controller._tracker = harness.tracker
+    return harness
+
+
+def test_watched_only_host_does_not_start_spoofer(h):
+    host = make_host()
+    host.watched = True
+    h.controller.register_host(host)
+    names = h.names()
+    assert "spoofer.add" not in names
+    assert "monitor.add" in names
+    assert "tracker.add_host" in names
+
+
+def test_block_after_watch_adds_spoofer_exactly_once(h):
+    host = make_host()
+    host.watched = True
+    h.controller.register_host(host)
+    h.clear_log()
+    h.controller.apply_effective(host, Direction.BOTH, BLOCK)
+    assert h.names().count("spoofer.add") == 1
+    h.clear_log()
+    h.controller.apply_effective(host, Direction.OUTGOING, BLOCK)
+    assert h.names().count("spoofer.add") == 0
+
+
+def test_spoofer_removed_when_last_policy_cleared_but_watch_kept(h):
+    host = make_host()
+    host.watched = True
+    h.controller.apply_effective(host, Direction.BOTH, BLOCK)
+    h.clear_log()
+    h.controller.free(host, Direction.BOTH)
+    names = h.names()
+    assert "spoofer.remove" in names
+    assert "monitor.remove" not in names  # still watched
+
+
+def test_shutdown_before_start_still_stops_components():
+    harness = Harness()
+    harness.controller.shutdown()
+    names = harness.names()
+    for expected in ("watcher.stop", "tracker.stop", "spoofer.stop",
+                     "limiter.cleanup", "monitor.stop", "bus.stop"):
+        assert expected in names
+    harness.controller.shutdown()
+    assert names.count("bus.stop") == 1
+
+
+def test_partial_start_failure_rolls_back_started_components():
+    harness = Harness()
+    harness.monitor.start = lambda: (_ for _ in ()).throw(RuntimeError("monitor boom"))
+    with pytest.raises(RuntimeError, match="monitor boom"):
+        harness.controller.start()
+    names = harness.names()
+    assert "spoofer.start" in names
+    assert "spoofer.stop" in names
+    assert "tracker.start" not in names
+    assert harness.controller._thread is None
+
+
+def test_shutdown_timeout_still_stops_bus_and_reports():
+    harness = Harness().start()
+    harness.controller.SHUTDOWN_TIMEOUT = 0.05
+    gate = threading.Event()
+    harness.controller.enqueue(lambda: gate.wait(2.0))
+    harness.clear_log()
+    try:
+        with pytest.raises(RuntimeError, match="timed out"):
+            harness.controller.shutdown()
+        gate.set()
+        harness.controller._thread.join(timeout=2.0)
+        assert not harness.controller._thread.is_alive()
+        names = harness.names()
+        assert "bus.stop" in names
+        assert "spoofer.stop" in names
+    finally:
+        gate.set()
+
+
+def test_bus_callback_performs_no_component_calls():
+    harness = _harness_with_tracker().start()
+    try:
+        host = make_host()
+        harness.controller.apply_effective(host, Direction.BOTH, BLOCK)
+        callback = harness.tracker.callbacks[host.mac]
+        harness.clear_log()
+        bus_thread = threading.Thread(target=callback, args=(host, "192.168.1.10", "192.168.1.99"))
+        bus_thread.start()
+        bus_thread.join(timeout=2.0)
+        assert harness.log.calls == []
+    finally:
+        harness.controller.shutdown()
+
+
+def test_queued_handler_exception_logged_and_worker_continues(h, caplog):
+    def boom():
+        raise RuntimeError("queued boom")
+
+    with caplog.at_level("ERROR"):
+        h.controller.enqueue(boom)
+        seen = []
+        h.controller.call(lambda: seen.append("next"))
+    assert seen == ["next"]
+    assert h.controller._thread.is_alive()
+    assert any("queued handler failed" in r.getMessage() for r in caplog.records)
+
+
+def test_untracked_host_address_change_makes_no_spoofer_or_monitor_calls(h):
+    host = make_host(addresses=(V4_A,))
+    h.clear_log()
+    h.controller.handle_addresses_changed(host, [V4_A], [V4_B])
+    names = h.names()
+    assert "spoofer.update_host" not in names
+    assert "monitor.replace_addresses" not in names
+    assert "provider.handle_discovery" in names
+
+
+def test_tracked_host_address_change_updates_spoofer_and_monitor(h):
+    host = make_host(addresses=(V4_A,))
+    host.watched = True
+    h.controller.register_host(host)
+    h.controller.apply_effective(host, Direction.BOTH, BLOCK)
+    h.clear_log()
+    h.controller.handle_addresses_changed(host, [V4_A], [V4_B])
+    names = h.names()
+    assert names.count("spoofer.update_host") == 1
+    assert names.count("monitor.replace_addresses") == 1

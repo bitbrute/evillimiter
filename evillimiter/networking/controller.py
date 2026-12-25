@@ -3,6 +3,10 @@
 One worker thread owns every host, policy, kernel, spoofer, monitor and tracker
 mutation. Public methods submit work and wait; registry events are enqueued.
 Bus-facing callbacks never touch the kernel.
+
+Membership rules:
+- spoofer: only while a host has a non-NONE policy (MITM required).
+- monitor/tracker: while a host has a policy or is watched.
 """
 
 from __future__ import annotations
@@ -48,7 +52,13 @@ def _resolve(direction: Any) -> tuple[Direction, ...]:
     return tuple(d for d in _SINGLE if resolved & d)
 
 
+def _has_policy(host: Host) -> bool:
+    return any(host.policy_for(d).kind is not PolicyKind.NONE for d in _SINGLE)
+
+
 class HostController:
+    SHUTDOWN_TIMEOUT = 60.0
+
     def __init__(
         self,
         interface: str,
@@ -89,8 +99,10 @@ class HostController:
         self._closed = False
         self._provider: Optional[PolicyProvider] = None
         self._listener = None
-        # mac -> host for hosts with spoofer/monitor/tracker membership
-        self._tracked: dict[str, Host] = {}
+        # macs currently held by the spoofer (policy-only membership)
+        self._spoofed: set[str] = set()
+        # macs currently held by monitor + tracker (policy or watched)
+        self._monitored: dict[str, Host] = {}
 
     # -- lifecycle -------------------------------------------------------
 
@@ -101,12 +113,14 @@ class HostController:
             if self._started:
                 return
             self._started = True
+        started: list[Any] = []
         try:
-            self._spoofer.start()
-            self._monitor.start()
-            self._tracker.start()
-            self._watcher.start()
+            for comp in (self._spoofer, self._monitor, self._tracker, self._watcher):
+                comp.start()
+                started.append(comp)
         except BaseException:
+            for comp in reversed(started):
+                self._guard(f"rollback stop {type(comp).__name__}", comp.stop)
             with self._lock:
                 self._started = False
             raise
@@ -121,15 +135,19 @@ class HostController:
             if self._closed:
                 return
             self._closed = True
-            started = self._started
             thread = self._thread
-        if not started:
-            return
-        if thread is None or threading.current_thread() is thread:
-            errors = self._shutdown_steps()
-        else:
-            errors = self._submit(self._shutdown_steps, timeout=60.0)
-        self._queue.put(_STOP)
+        errors: list[str] = []
+        try:
+            if thread is None or not thread.is_alive() or threading.current_thread() is thread:
+                errors = self._shutdown_steps()
+            else:
+                errors = self._submit(self._shutdown_steps, timeout=self.SHUTDOWN_TIMEOUT)
+        except Exception as exc:
+            logger.exception("[HostController] shutdown dispatch failed")
+            errors.append(f"worker: {exc}")
+        finally:
+            # FIFO: any steps job already queued runs before this sentinel.
+            self._queue.put(_STOP)
         if thread is not None and threading.current_thread() is not thread:
             thread.join(timeout=5.0)
         if errors:
@@ -302,11 +320,12 @@ class HostController:
     def _do_addresses(self, host: Host, old: tuple, new: tuple) -> None:
         old_primary = next((a.address for a in old if a.family == 4), None)
         old_v6 = tuple(a.address for a in old if a.family == 6)
-        self._guard("spoofer update", self._spoofer.update_host, host, old_primary, old_v6)
+        if host.mac in self._spoofed:
+            self._guard("spoofer update", self._spoofer.update_host, host, old_primary, old_v6)
         if not self._limiter.state(host).empty:
             self._guard("limiter refresh", self._limiter.refresh_addresses, host, old, new)
-        self._guard("monitor replace", self._monitor.replace_addresses, host, old, new)
-        if host.mac in self._tracked:
+        if host.mac in self._monitored:
+            self._guard("monitor replace", self._monitor.replace_addresses, host, old, new)
             self._guard("tracker refresh", self._refresh_tracker, host)
         self._notify_provider("handle_discovery", host)
 
@@ -315,45 +334,49 @@ class HostController:
         self._tracker.add_host(host, self._on_ip_change)
 
     def _sync_tracking(self, host: Host) -> None:
-        want = host.watched or any(
-            host.policy_for(d).kind is not PolicyKind.NONE for d in _SINGLE
-        )
-        tracked = host.mac in self._tracked
-        if want and not tracked:
-            self._track(host)
-        elif tracked and not want:
-            self._untrack(host)
+        policy = _has_policy(host)
+        self._sync_spoofer(host, policy)
+        self._sync_monitor(host, policy or host.watched)
 
-    def _track(self, host: Host) -> None:
+    def _sync_spoofer(self, host: Host, want: bool) -> None:
+        if not want:
+            self._drop_spoofer(host)
+            return
+        if host.mac in self._spoofed:
+            return
         self._spoofer.add(host)
+        self._spoofed.add(host.mac)
+
+    def _drop_spoofer(self, host: Host) -> None:
+        if host.mac not in self._spoofed:
+            return
+        self._spoofer.remove(host)
+        self._spoofed.discard(host.mac)
+
+    def _sync_monitor(self, host: Host, want: bool) -> None:
+        if not want:
+            self._drop_monitor(host)
+            return
+        if host.mac in self._monitored:
+            return
+        self._monitor.add(host)
         try:
-            self._monitor.add(host)
             self._tracker.add_host(host, self._on_ip_change)
         except Exception:
-            self._guard("spoofer rollback", self._spoofer.remove, host)
             self._guard("monitor rollback", self._monitor.remove, host)
             raise
-        self._tracked[host.mac] = host
+        self._monitored[host.mac] = host
 
-    def _untrack(self, host: Host) -> None:
-        self._tracked.pop(host.mac, None)
-        errors: list[Exception] = []
-        for fn in (
-            lambda: self._spoofer.remove(host),
-            lambda: self._monitor.remove(host),
-            lambda: self._tracker.remove_host(host),
-        ):
-            try:
-                fn()
-            except Exception as exc:
-                logger.exception("[HostController] untrack step failed for %s", host.mac)
-                errors.append(exc)
-        if errors:
-            raise errors[0]
+    def _drop_monitor(self, host: Host) -> None:
+        if host.mac not in self._monitored:
+            return
+        self._monitor.remove(host)
+        self._tracker.remove_host(host)
+        self._monitored.pop(host.mac, None)
 
     def _on_ip_change(self, host: Host, old_ip: str, new_ip: str) -> None:
-        # Bus-thread callback: observation only. Registry observation drives
-        # the ADDRESSES update that reconciles components.
+        # Bus-thread callback: observation only, no kernel or component calls.
+        # Tracker-driven reconciliation is deferred to Task 21.
         logger.debug("[HostController] tracker saw %s move %s -> %s", host.mac, old_ip, new_ip)
 
     def _notify_provider(self, method: str, host: Host) -> None:
@@ -393,6 +416,7 @@ class HostController:
     def _on_gone(self, host: Host) -> None:
         if not self._limiter.state(host).empty:
             self._guard("limiter clear", self._limiter.clear, host, Direction.BOTH)
-        self._guard("untrack", self._untrack, host)
+        self._guard("spoofer drop", self._drop_spoofer, host)
+        self._guard("monitor drop", self._drop_monitor, host)
         # Policy bindings (host.upload_policy/download_policy) are kept on purpose.
         self._notify_provider("handle_lost", host)
