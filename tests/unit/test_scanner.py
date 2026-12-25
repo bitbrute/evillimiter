@@ -418,3 +418,47 @@ def test_render_scan_json_schema_and_ipv6_only_host():
     assert v6 and v6[0]["ipv4"] == [] and v6[0]["ipv6"] == ["fe80::44"]
     assert set(payload["stats"]) >= {"candidates", "probed", "answered", "retries"}
     assert "\x1b[" not in text
+
+
+def test_gateway_and_attacker_arp_never_reach_registry():
+    bus = ReplyingBus()
+    scanner, registry, _ = make_scanner(bus)
+    seen_ips: list[str] = []
+    original = registry.observe
+
+    def spy(obs):
+        seen_ips.extend(a.address for a in obs.addresses)
+        return original(obs)
+
+    registry.observe = spy
+    scanner.start_background()
+    bus.emit(arp_frame("00:aa:bb:cc:dd:01", GATEWAY_IP))
+    bus.emit(arp_frame("00:aa:bb:cc:dd:02", ATTACKER_IP))
+    bus.emit(arp_frame("aa:00:00:00:00:10", "10.0.0.10"))
+    assert GATEWAY_IP not in seen_ips
+    assert ATTACKER_IP not in seen_ips
+    assert seen_ips == ["10.0.0.10"]
+    assert registry.get_by_mac("00:aa:bb:cc:dd:01") is None
+
+
+def test_include_ipv6_defaults_false_and_true_raises_explicitly():
+    assert ScanOptions().include_ipv6 is False
+    bus = ReplyingBus()
+    scanner, _, _ = make_scanner(bus)
+    with pytest.raises(ScanError, match="Task 16"):
+        scanner.scan(ScanOptions(iprange="10.0.0.0/29", include_ipv6=True))
+    assert bus.sent == []
+
+
+def test_netbios_probe_skipped_when_cancelled():
+    replies = {"10.0.0.3": "aa:00:00:00:00:03"}
+    bus = ReplyingBus(replies)
+    enricher = RecordingEnricher()
+    scanner, _, _ = make_scanner(bus, enricher=enricher)
+    cancel = threading.Event()
+    cancel.set()
+    result = scanner.scan(
+        ScanOptions(iprange="10.0.0.0/29", fingerprint=True), cancel=cancel
+    )
+    assert result.stats.cancelled is True
+    assert enricher.netbios_calls == 0

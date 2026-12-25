@@ -50,7 +50,7 @@ class ScanOptions:
     iprange: Any = None
     profile: ScanProfile = ScanProfile.BALANCED
     fingerprint: bool = True
-    include_ipv6: bool = True
+    include_ipv6: bool = False
     passive_duration: float = 5.0
     max_hosts: int = MAX_CANDIDATES
     show_progress: bool = False
@@ -157,6 +157,8 @@ class HostScanner:
             raise ScanError("scan range is required for active profiles")
         if options.profile is not ScanProfile.PASSIVE and not self.attacker_ip:
             raise ScanError("attacker IP is required for active scans")
+        if options.include_ipv6:
+            raise ScanError("include_ipv6 is not implemented until Task 16")
 
         candidates = self._candidates(network) if network is not None else []
         with self._lock:
@@ -220,6 +222,8 @@ class HostScanner:
             if arp is None or self._is_self(arp.sender_mac):
                 return
             if arp.sender_ip in ("0.0.0.0", ""):
+                return
+            if arp.sender_ip in (self.gateway_ip, self.attacker_ip):
                 return
             with state.lock:
                 if arp.op == 2 and arp.sender_ip in state.pending:
