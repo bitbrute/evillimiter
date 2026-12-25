@@ -1,3 +1,8 @@
+import threading
+
+import pytest
+
+from evillimiter.networking import spoof as spoof_mod
 from evillimiter.networking.app_parsers import parse_ndp
 from evillimiter.networking.host import Host, HostAddress
 from evillimiter.networking.raw_socket_utils import parse_arp_reply
@@ -91,6 +96,12 @@ def ndp_of(frame):
     return parse_ndp(frame)
 
 
+def assert_attacker_eth_src(frames):
+    assert frames, "expected restore frames"
+    for frame in frames:
+        assert eth_src(frame) == LOCAL, f"restore frame src {eth_src(frame)} != attacker"
+
+
 def test_add_ipv4_poisons_both_directions():
     spoofer, sender = make_spoofer(ipv6=False)
     spoofer.start()
@@ -167,12 +178,18 @@ def test_ipv6_missing_config_sends_no_ndp_and_no_forwarding():
 
 
 def test_stop_restores_before_socket_close_and_calls_restore_hook():
-    restored = []
     sender = FakeSender()
+    events = []
+
+    def factory(iface):
+        return FakeSocket(sender)
+
     spoofer, _ = make_spoofer(
         sender=sender,
+        packet_sender=None,
+        socket_factory=factory,
         enable_ipv6_forwarding=lambda: None,
-        restore_ipv6_forwarding=lambda: restored.append(sender.closed),
+        restore_ipv6_forwarding=lambda: events.append(("hook", sender.closed)),
     )
     spoofer.start()
     spoofer.add(make_host(ipv6=(VICTIM_LL,)))
@@ -181,14 +198,16 @@ def test_stop_restores_before_socket_close_and_calls_restore_hook():
 
     restore = sender.frames[before:]
     assert restore, "stop must emit restore frames"
-    arps = [arp_of(f) for f in restore]
-    arps = [a for a in arps if a is not None]
+    assert_attacker_eth_src(restore)
+    arps = [a for a in (arp_of(f) for f in restore) if a is not None]
     assert any(a.sender_ip == GW_IP and a.sender_mac == GW_MAC for a in arps)
     assert any(a.sender_ip == VICTIM_IP and a.sender_mac == VICTIM_MAC for a in arps)
     ndp = [ndp_of(f) for f in restore]
     assert any(n and n.kind == "na" and n.src_mac == GW_MAC for n in ndp)
     assert any(n and n.kind == "ra" and n.router_lifetime == 0 for n in ndp)
-    assert restored == [False], "restore hook must run before socket close"
+    # hook ran after all restore sends and before the socket was closed
+    assert events == [("hook", False)]
+    assert sender.closed is True
     assert spoofer.status() == SpooferStatus(
         running=False,
         hosts=0,
@@ -218,6 +237,7 @@ def test_remove_last_ipv6_host_restores_and_keeps_running():
         spoofer.add(host)
         before = len(sender.frames)
         spoofer.remove(host)
+        assert_attacker_eth_src(sender.frames[before:])
         restore = [ndp_of(f) for f in sender.frames[before:]]
         assert any(n and n.kind == "ra" and n.router_lifetime == 0 for n in restore)
         assert restored == [1]
@@ -240,6 +260,7 @@ def test_update_host_restores_old_mapping_and_poisons_new_addresses():
         spoofer.update_host(host, old_primary_ip="192.168.1.10", old_ipv6_addresses=())
 
         frames = sender.frames[before:]
+        assert_attacker_eth_src(frames[:3])
         arps = [arp_of(f) for f in frames]
         arps = [a for a in arps if a is not None]
         old_restore = [a for a in arps if a.sender_ip == "192.168.1.10"]
@@ -273,6 +294,7 @@ def test_remove_with_restore_restores_both_sides():
         spoofer.add(host)
         before = len(sender.frames)
         spoofer.remove(host, restore=True)
+        assert_attacker_eth_src(sender.frames[before:])
         arps = [arp_of(f) for f in sender.frames[before:]]
         arps = [a for a in arps if a is not None]
         to_victim = [a for a in arps if a.target_ip == VICTIM_IP and a.sender_ip == GW_IP]
@@ -321,9 +343,10 @@ def test_five_socket_errors_invoke_interface_failure_once():
     )
     spoofer.start()
     try:
-        for index in range(3):
-            spoofer.add(make_host(ipv4=f"192.168.1.{30 + index}", mac=f"02:00:00:00:01:{index:02x}"))
-        spoofer.remove(make_host(ipv4="192.168.1.30", mac="02:00:00:00:01:00"), restore=True)
+        spoofer.add(make_host(ipv4="192.168.1.30", mac="02:00:00:00:01:00"))
+        spoofer.add(make_host(ipv4="192.168.1.31", mac="02:00:00:00:01:01"))
+        with pytest.raises(spoof_mod.SpooferError):
+            spoofer.add(make_host(ipv4="192.168.1.32", mac="02:00:00:00:01:02"))
         assert calls == [1]
         assert spoofer.status().interface_failures == 1
     finally:
@@ -362,5 +385,121 @@ def test_add_ignores_gateway_and_self():
         spoofer.add(make_host(mac=LOCAL))
         assert sender.frames == []
         assert spoofer.status().hosts == 0
+    finally:
+        spoofer.stop()
+
+
+def test_restore_na_frames_use_attacker_ethernet_source_with_real_target_mac():
+    spoofer, sender = make_spoofer(enable_ipv6_forwarding=lambda: None)
+    spoofer.start()
+    try:
+        host = make_host(ipv6=(VICTIM_LL,))
+        spoofer.add(host)
+        before = len(sender.frames)
+        spoofer.remove(host, restore=True)
+        na = [f for f in sender.frames[before:] if (n := ndp_of(f)) and n.kind == "na"]
+        assert na, "restore must include NA frames"
+        assert_attacker_eth_src(na)
+        for frame in na:
+            assert ndp_of(frame).src_mac in (GW_MAC, VICTIM_MAC)
+    finally:
+        spoofer.stop()
+
+
+# W1 -- interface failure stops the spoofer
+
+
+def test_interface_failure_stops_spoofer_and_add_does_not_claim_spoofed():
+    calls = []
+    sender = FakeSender()
+    sender.fail = lambda frame: OSError(100, "network down")
+    spoofer, _ = make_spoofer(
+        sender=sender,
+        ipv6=False,
+        on_interface_failure=lambda: calls.append(1),
+    )
+    spoofer.start()
+    h1 = make_host()
+    h2 = make_host(ipv4="192.168.1.11", mac="02:00:00:00:00:11")
+    h3 = make_host(ipv4="192.168.1.12", mac="02:00:00:00:00:12")
+    spoofer.add(h1)  # per-host send failures: no raise, host stays in backoff
+    spoofer.add(h2)
+    with pytest.raises(spoof_mod.SpooferError):
+        spoofer.add(h3)  # fifth consecutive socket error: interface down
+    assert calls == [1]
+    assert h3.spoofed is False and h1.spoofed is False and h2.spoofed is False
+    status = spoofer.status()
+    assert status.running is False
+    assert status.interface_failures == 1
+    assert status.hosts == 0
+
+    sent_before = len(sender.frames)
+    late = make_host(ipv4="192.168.1.99", mac="02:00:00:00:01:99")
+    with pytest.raises(spoof_mod.SpooferError):
+        spoofer.add(late)
+    assert late.spoofed is False
+    assert calls == [1]
+    assert len(sender.frames) == sent_before
+    spoofer.stop()
+
+
+# W2 -- command timeout semantics
+
+
+def test_timed_out_queued_command_is_not_applied():
+    gate = threading.Event()
+    entered = threading.Event()
+    sender = FakeSender()
+
+    def block_first(frame):
+        if not entered.is_set():
+            entered.set()
+            gate.wait(5)
+        return None
+
+    sender.fail = block_first
+    spoofer, _ = make_spoofer(sender=sender, ipv6=False)
+    spoofer.start()
+    first = make_host()
+    worker = threading.Thread(target=spoofer.add, args=(first,))
+    worker.start()
+    assert entered.wait(2)
+    spoofer.COMMAND_TIMEOUT = 0.2
+    queued = make_host(ipv4="192.168.1.11", mac="02:00:00:00:00:11")
+    with pytest.raises(spoof_mod.SpooferError, match="not applied"):
+        spoofer.add(queued)
+    gate.set()
+    worker.join(2)
+    status = spoofer.status()
+    assert status.hosts == 1
+    assert queued.spoofed is False
+    spoofer.stop()
+
+
+# W3 -- per-host backoff growth and cap
+
+
+def test_backoff_doubles_and_caps_at_30_seconds():
+    clock = FakeClock()
+
+    def failing(frame):
+        raise ValueError("boom")
+
+    spoofer, _ = make_spoofer(clock=clock, ipv6=False, packet_sender=failing)
+    spoofer.start()
+    try:
+        host = make_host()
+        spoofer.add(host)  # first failed burst
+        entry = spoofer._entries[host.mac]
+        gaps = [entry.next_due - clock.now]
+
+        def step():
+            clock.now = entry.next_due  # runs on worker: no tick race
+            spoofer._burst(entry)
+            return entry.next_due - clock.now
+
+        gaps += [spoofer._call(step) for _ in range(6)]
+        assert gaps == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+        assert spoofer.status().host_failures[VICTIM_MAC] == 7
     finally:
         spoofer.stop()

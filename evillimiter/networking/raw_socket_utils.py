@@ -81,6 +81,7 @@ def serialize_arp_packet(
     dst_ip: str,
     operation: int = 2,
     gateway_mac: Optional[str] = None,
+    eth_src_mac: Optional[str] = None,
 ) -> bytes:
     """
     Serialize ARP packet to bytes using struct.pack (zero allocation).
@@ -95,6 +96,7 @@ def serialize_arp_packet(
         dst_ip: Destination IP (e.g., '192.168.1.100')
         operation: ARP operation (1=who-has request, 2=is-at reply)
         gateway_mac: Gateway MAC for unicast replies (WiFi compatibility)
+        eth_src_mac: Ethernet source MAC override; None uses src_mac (default)
 
     Returns:
         Complete Ethernet + ARP packet as bytes (ready to sendto raw socket)
@@ -102,11 +104,16 @@ def serialize_arp_packet(
     # Parse MAC addresses (colon-separated hex strings to bytes)
     src_mac_bytes = bytes.fromhex(src_mac.replace(":", ""))
     dst_mac_bytes = bytes.fromhex(dst_mac.replace(":", ""))
+    eth_src_bytes = (
+        src_mac_bytes
+        if eth_src_mac is None
+        else bytes.fromhex(eth_src_mac.replace(":", ""))
+    )
 
     # Ethernet header (14 bytes)
     # Format: dst_mac (6) + src_mac (6) + type (2)
     eth_header = (
-        dst_mac_bytes + src_mac_bytes + struct.pack(">H", 0x0806)
+        dst_mac_bytes + eth_src_bytes + struct.pack(">H", 0x0806)
     )  # 0x0806 = ARP
 
     # Parse IP addresses (dotted decimal to 4-byte network order)

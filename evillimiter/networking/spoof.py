@@ -70,6 +70,8 @@ def _usable_v6(addresses) -> List[str]:
 
 
 class ARPSpoofer:
+    COMMAND_TIMEOUT = 5.0
+
     def __init__(
         self,
         interface: str,
@@ -195,13 +197,21 @@ class ARPSpoofer:
         with self._lock:
             return fn(*args)
 
-    def _submit(self, fn, *args, timeout: float = 5.0):
+    def _submit(self, fn, *args, timeout: Optional[float] = None):
+        """Run fn on the worker and wait.
+
+        On timeout a still-queued command is cancelled and SpooferError is raised
+        with the command NOT applied. A command already running is awaited to
+        completion so its outcome is never reported as failed when it applied.
+        """
         future: concurrent.futures.Future = concurrent.futures.Future()
         self._queue.put((fn, args, future))
         try:
-            return future.result(timeout=timeout)
+            return future.result(timeout=self.COMMAND_TIMEOUT if timeout is None else timeout)
         except concurrent.futures.TimeoutError as exc:
-            raise SpooferError("spoofer worker did not respond in time") from exc
+            if future.cancel():
+                raise SpooferError("spoofer busy: command not applied") from exc
+            return future.result()
 
     def _run(self) -> None:
         while self._running:
@@ -211,10 +221,11 @@ class ARPSpoofer:
                 item = None
             if item is not None:
                 fn, args, future = item
-                try:
-                    future.set_result(fn(*args))
-                except BaseException as exc:  # propagate to submitter
-                    future.set_exception(exc)
+                if future.set_running_or_notify_cancel():
+                    try:
+                        future.set_result(fn(*args))
+                    except BaseException as exc:  # propagate to submitter
+                        future.set_exception(exc)
             if self._running:
                 try:
                     self._tick()
@@ -228,7 +239,8 @@ class ARPSpoofer:
                 _fn, _args, future = self._queue.get_nowait()
             except queue.Empty:
                 return
-            future.set_exception(SpooferError("spoofer stopped"))
+            if future.set_running_or_notify_cancel():
+                future.set_exception(SpooferError("spoofer stopped"))
 
     def _wait_time(self) -> float:
         if not self._entries:
@@ -240,6 +252,8 @@ class ARPSpoofer:
     # ---- commands (run on worker or inline under lock) ---------------------
 
     def _do_add(self, host: Host) -> None:
+        if not self._running:
+            raise SpooferError("spoofer is not running")
         if self._is_protected(host):
             return
         frames = self._build_frames(host)
@@ -256,9 +270,8 @@ class ARPSpoofer:
             else:
                 self._entries[key] = previous
             raise
-        host.spoofed = True
-        if self._running:
-            self._burst(self._entries[key])
+        self._burst(self._entries[key])
+        self._mark_spoofed(host, key)
 
     def _do_remove(self, host: Host, restore: bool) -> None:
         self._entries.pop(host.mac, None)
@@ -287,9 +300,15 @@ class ARPSpoofer:
         entry.frames = self._build_frames(host)
         entry.consecutive_failures = 0
         self._sync_forwarding()
+        self._burst(entry)
+        self._mark_spoofed(host, host.mac)
+
+    def _mark_spoofed(self, host: Host, key: str) -> None:
+        if not self._running:
+            host.spoofed = False
+            self._entries.pop(key, None)
+            raise SpooferError("interface failed while spoofing host")
         host.spoofed = True
-        if self._running:
-            self._burst(entry)
 
     def _do_set_gateway_ipv6(self, address: Optional[str]) -> None:
         self.gateway_ipv6 = address
@@ -375,6 +394,17 @@ class ARPSpoofer:
             return
         self._interface_down = True
         self._interface_failures += 1
+        self._running = False  # stop scheduling; worker exits after this command
+        for entry in self._entries.values():
+            entry.host.spoofed = False
+        self._entries.clear()
+        sock, self._socket = self._socket, None
+        self._sender = None
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
         IO.error("[ARPSpoofer] interface send failures exceeded threshold")
         if self._on_interface_failure is not None:
             try:
@@ -480,6 +510,8 @@ class ARPSpoofer:
         return frames
 
     def _gateway_restore_v4(self, victim_mac: str, victim_ip: str) -> List[bytes]:
+        # ARP sender carries the real victim MAC; Ethernet source stays attacker
+        # so the switch CAM table is not poisoned with a victim/gateway MAC.
         return [
             serialize_arp_packet(
                 src_mac=victim_mac,
@@ -487,13 +519,14 @@ class ARPSpoofer:
                 src_ip=victim_ip,
                 dst_ip=self.gateway_ip,
                 operation=2,
+                eth_src_mac=self.local_mac,
             )
         ]
 
     def _gateway_restore_v6(self, victim_mac: str, victims: List[str]) -> List[bytes]:
         return [
             serialize_neighbor_advertisement(
-                src_mac=victim_mac,
+                src_mac=self.local_mac,
                 src_ipv6=victim,
                 target_ipv6=victim,
                 target_mac=victim_mac,
@@ -513,6 +546,7 @@ class ARPSpoofer:
                     src_ip=self.gateway_ip,
                     dst_ip=address.address,
                     operation=2,
+                    eth_src_mac=self.local_mac,
                 )
             )
             frames += self._gateway_restore_v4(victim_mac, address.address)
@@ -521,7 +555,7 @@ class ARPSpoofer:
             for victim in victims:
                 frames.append(
                     serialize_neighbor_advertisement(
-                        src_mac=self.gateway_mac,
+                        src_mac=self.local_mac,
                         src_ipv6=self.gateway_ipv6,
                         target_ipv6=self.gateway_ipv6,
                         target_mac=self.gateway_mac,
