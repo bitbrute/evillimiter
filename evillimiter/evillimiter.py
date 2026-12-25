@@ -4,36 +4,74 @@ import os.path
 import argparse
 import platform
 import collections
-import pkg_resources
+from importlib.metadata import version as get_package_version
+
+# ============================================================================
+# Suppress Scapy and Python warnings BEFORE importing local modules
+# This must be done early to prevent Scapy startup warnings from cluttering
+# the terminal (IPv6 routes, runtime warnings, deprecation warnings, etc.)
+# ============================================================================
+import logging
+import warnings
+
+# Suppress Scapy runtime warnings (IPv6, route warnings, etc.)
+logging.getLogger("scapy.runtime").setLevel(logging.ERROR)
+logging.getLogger("scapy").setLevel(logging.ERROR)
+
+# Suppress Python deprecation and other warnings
+warnings.filterwarnings("ignore", category=Warning)
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=ResourceWarning)
+
+# Suppress Scapy's own verbose output (if conf is available early)
+try:
+    from scapy.config import conf
+
+    conf.verb = 0  # Disable Scapy verbose mode globally
+except ImportError:
+    pass  # Scapy not yet loaded, will be configured later
+# ============================================================================
 
 import evillimiter.networking.utils as netutils
 from evillimiter.menus.main_menu import MainMenu
 from evillimiter.console.banner import get_main_banner
 from evillimiter.console.io import IO
+from evillimiter.networking.cleanup import initialize_cleanup, get_cleanup_manager
 
 
-InitialArguments = collections.namedtuple('InitialArguments', 'interface, gateway_ip, netmask, gateway_mac')
+InitialArguments = collections.namedtuple(
+    "InitialArguments", "interface, gateway_ip, netmask, gateway_mac, attacker_ip"
+)
 
 
 def get_init_content():
-    with open(os.path.join(os.path.abspath(os.path.dirname(__file__)), '__init__.py'), 'r') as f:
+    with open(
+        os.path.join(os.path.abspath(os.path.dirname(__file__)), "__init__.py"), "r"
+    ) as f:
         return f.read()
 
 
 def get_version():
-    version_match = re.search(r'^__version__ = [\'"](\d\.\d\.\d)[\'"]', get_init_content(), re.M)
+    version_match = re.search(
+        r'^__version__ = [\'"](\d\.\d\.\d)[\'"]', get_init_content(), re.M
+    )
     if version_match:
         return version_match.group(1)
-    
-    raise RuntimeError('Unable to locate version string.')
+
+    raise RuntimeError("Unable to locate version string.")
 
 
 def get_description():
-    desc_match = re.search(r'^__description__ = [\'"]((.)*)[\'"]', get_init_content(), re.M)
+    desc_match = re.search(
+        r'^__description__\s*=\s*(?:\(\s*)?[\'"](.*?)[\'"]',
+        get_init_content(),
+        re.M | re.S,
+    )
     if desc_match:
         return desc_match.group(1)
-    
-    raise RuntimeError('Unable to locate description string.')
+
+    raise RuntimeError("Unable to locate description string.")
 
 
 def is_privileged():
@@ -41,7 +79,7 @@ def is_privileged():
 
 
 def is_linux():
-    return platform.system() == 'Linux'
+    return platform.system() == "Linux"
 
 
 def parse_arguments():
@@ -50,12 +88,37 @@ def parse_arguments():
     using argparse
     """
     parser = argparse.ArgumentParser(description=get_description())
-    parser.add_argument('-i', '--interface', help='network interface connected to the target network. automatically resolved if not specified.')
-    parser.add_argument('-g', '--gateway-ip', dest='gateway_ip', help='default gateway ip address. automatically resolved if not specified.')
-    parser.add_argument('-m', '--gateway-mac', dest='gateway_mac', help='gateway mac address. automatically resolved if not specified.')
-    parser.add_argument('-n', '--netmask', help='netmask for the network. automatically resolved if not specified.')
-    parser.add_argument('-f', '--flush', action='store_true', help='flush current iptables (firewall) and tc (traffic control) settings.')
-    parser.add_argument('--colorless', action='store_true', help='disable colored output.')
+    parser.add_argument(
+        "-i",
+        "--interface",
+        help="network interface connected to the target network. automatically resolved if not specified.",
+    )
+    parser.add_argument(
+        "-g",
+        "--gateway-ip",
+        dest="gateway_ip",
+        help="default gateway ip address. automatically resolved if not specified.",
+    )
+    parser.add_argument(
+        "-m",
+        "--gateway-mac",
+        dest="gateway_mac",
+        help="gateway mac address. automatically resolved if not specified.",
+    )
+    parser.add_argument(
+        "-n",
+        "--netmask",
+        help="netmask for the network. automatically resolved if not specified.",
+    )
+    parser.add_argument(
+        "-f",
+        "--flush",
+        action="store_true",
+        help="flush current iptables (firewall) and tc (traffic control) settings.",
+    )
+    parser.add_argument(
+        "--colorless", action="store_true", help="disable colored output."
+    )
 
     return parser.parse_args()
 
@@ -69,56 +132,92 @@ def process_arguments(args):
     if args.interface is None:
         interface = netutils.get_default_interface()
         if interface is None:
-            IO.error('default interface could not be resolved. specify manually (-i).')
+            IO.error("default interface could not be resolved. specify manually (-i).")
             return
     else:
         interface = args.interface
         if not netutils.exists_interface(interface):
-            IO.error('interface {}{}{} does not exist.'.format(IO.Fore.LIGHTYELLOW_EX, interface, IO.Style.RESET_ALL))
+            IO.error(
+                "interface {}{}{} does not exist.".format(
+                    IO.Fore.LIGHTYELLOW_EX, interface, IO.Style.RESET_ALL
+                )
+            )
             return
 
-    IO.ok('interface: {}{}{}'.format(IO.Fore.LIGHTYELLOW_EX, interface, IO.Style.RESET_ALL))
+    IO.ok(
+        "interface: {}{}{}".format(
+            IO.Fore.LIGHTYELLOW_EX, interface, IO.Style.RESET_ALL
+        )
+    )
 
     if args.gateway_ip is None:
         gateway_ip = netutils.get_default_gateway()
         if gateway_ip is None:
-            IO.error('default gateway address could not be resolved. specify manually (-g).')
+            IO.error(
+                "default gateway address could not be resolved. specify manually (-g)."
+            )
             return
     else:
         gateway_ip = args.gateway_ip
 
-    IO.ok('gateway ip: {}{}{}'.format(IO.Fore.LIGHTYELLOW_EX, gateway_ip, IO.Style.RESET_ALL))
+    IO.ok(
+        "gateway ip: {}{}{}".format(
+            IO.Fore.LIGHTYELLOW_EX, gateway_ip, IO.Style.RESET_ALL
+        )
+    )
 
     if args.gateway_mac is None:
         gateway_mac = netutils.get_mac_by_ip(interface, gateway_ip)
         if gateway_mac is None:
-            IO.error('gateway mac address could not be resolved.')
+            IO.error("gateway mac address could not be resolved.")
             return
     else:
         if netutils.validate_mac_address(args.gateway_mac):
             gateway_mac = args.gateway_mac.lower()
         else:
-            IO.error('gateway mac is invalid.')
+            IO.error("gateway mac is invalid.")
             return
 
-    IO.ok('gateway mac: {}{}{}'.format(IO.Fore.LIGHTYELLOW_EX, gateway_mac, IO.Style.RESET_ALL))
+    IO.ok(
+        "gateway mac: {}{}{}".format(
+            IO.Fore.LIGHTYELLOW_EX, gateway_mac, IO.Style.RESET_ALL
+        )
+    )
 
     if args.netmask is None:
         netmask = netutils.get_default_netmask(interface)
         if netmask is None:
-            IO.error('netmask could not be resolved. specify manually (-n).')
+            IO.error("netmask could not be resolved. specify manually (-n).")
             return
     else:
         netmask = args.netmask
 
-    IO.ok('netmask: {}{}{}'.format(IO.Fore.LIGHTYELLOW_EX, netmask, IO.Style.RESET_ALL))
+    IO.ok("netmask: {}{}{}".format(IO.Fore.LIGHTYELLOW_EX, netmask, IO.Style.RESET_ALL))
+
+    # Get attacker's own IP address
+    attacker_ip = netutils.get_local_ip(interface)
+    if attacker_ip is None:
+        IO.error("attacker ip address could not be resolved.")
+        return
+
+    IO.ok(
+        "attacker ip: {}{}{}".format(
+            IO.Fore.LIGHTYELLOW_EX, attacker_ip, IO.Style.RESET_ALL
+        )
+    )
 
     if args.flush:
         netutils.flush_network_settings(interface)
         IO.spacer()
-        IO.ok('flushed network settings')
+        IO.ok("flushed network settings")
 
-    return InitialArguments(interface=interface, gateway_ip=gateway_ip, gateway_mac=gateway_mac, netmask=netmask)
+    return InitialArguments(
+        interface=interface,
+        gateway_ip=gateway_ip,
+        gateway_mac=gateway_mac,
+        netmask=netmask,
+        attacker_ip=attacker_ip,
+    )
 
 
 def initialize(interface):
@@ -127,12 +226,14 @@ def initialize(interface):
     """
     if not netutils.create_qdisc_root(interface):
         IO.spacer()
-        IO.error('qdisc root handle could not be created. maybe flush network settings (--flush).')
+        IO.error(
+            "qdisc root handle could not be created. maybe flush network settings (--flush)."
+        )
         return False
 
     if not netutils.enable_ip_forwarding():
         IO.spacer()
-        IO.error('ip forwarding could not be enabled.')
+        IO.error("ip forwarding could not be enabled.")
         return False
 
     return True
@@ -142,8 +243,15 @@ def cleanup(interface):
     """
     Resets what has been initialized
     """
+    cleanup_mgr = get_cleanup_manager()
+    if cleanup_mgr is not None:
+        cleanup_mgr.perform_cleanup()
+        return
+
+    # Safe fallback: delete only the tool-owned qdisc. We intentionally avoid
+    # touching iptables chains or toggling ip_forward because the original
+    # state is unknown at this point.
     netutils.delete_qdisc_root(interface)
-    netutils.disable_ip_forwarding()
 
 
 def run():
@@ -157,24 +265,45 @@ def run():
     IO.print(get_main_banner(version))
 
     if not is_linux():
-        IO.error('run under linux.')
+        IO.error("run under linux.")
         return
 
     if not is_privileged():
-        IO.error('run as root.')
+        IO.error("run as root.")
         return
 
     args = process_arguments(args)
 
     if args is None:
         return
-    
-    if initialize(args.interface):
-        IO.spacer()        
-        menu = MainMenu(version, args.interface, args.gateway_ip, args.gateway_mac, args.netmask)
-        menu.start()
-        cleanup(args.interface)
+
+    # ========== Initialize Bulletproof Cleanup Manager FIRST ==========
+    # This ensures network safety even if the application crashes
+    cleanup_mgr = None
+    try:
+        IO.spacer()
+        cleanup_mgr = initialize_cleanup(args.interface, verbose=True)
+        IO.spacer()
+        # ===================================================================
+
+        if initialize(args.interface):
+            IO.spacer()
+            menu = MainMenu(
+                version,
+                args.interface,
+                args.gateway_ip,
+                args.gateway_mac,
+                args.netmask,
+                cleanup_mgr,
+                args.attacker_ip,
+            )
+            menu.start()
+    finally:
+        # Cleanup manager handles signals/atexit, but this ensures clean exit
+        # even when the menu loop exits via an exception or early return.
+        if cleanup_mgr is not None:
+            cleanup_mgr.perform_cleanup()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     run()
