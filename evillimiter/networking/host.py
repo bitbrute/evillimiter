@@ -227,9 +227,8 @@ class Host:
             raise ValueError(f"invalid host state: {state!r}")
         self.state = state
 
-        now = time.time()
         if last_seen is None:
-            last_seen_value = now
+            last_seen_value = time.time()
         else:
             last_seen_value = float(last_seen)
         if first_seen is None:

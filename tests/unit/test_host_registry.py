@@ -258,9 +258,10 @@ def test_address_conflict_latest_wins_moves_address_and_emits_for_both():
 
     events = listener.updates[before:]
     assert len(events) == 2
-    assert all(event.kind is HostUpdateKind.ADDRESSES for event in events)
     by_mac = {event.host.mac: event for event in events}
     assert set(by_mac) == {MAC_A, MAC_B}
+    assert by_mac[MAC_A].kind is HostUpdateKind.ADDRESSES
+    assert by_mac[MAC_B].kind is HostUpdateKind.NEW
 
     # Old owner loses the address; new owner gains it; both hosts stay.
     assert by_mac[MAC_A].old_addresses == (V4_A, V6_A)
@@ -268,7 +269,8 @@ def test_address_conflict_latest_wins_moves_address_and_emits_for_both():
     assert by_mac[MAC_B].old_addresses == ()
     assert by_mac[MAC_B].new_addresses == (V4_A,)
     assert conflict is by_mac[MAC_B]
-    assert conflict.kind is HostUpdateKind.ADDRESSES
+    assert conflict.kind is HostUpdateKind.NEW
+    assert conflict.reason == "address_conflict"
 
     host_b = registry.get_by_mac(MAC_B)
     assert host_a is not host_b
@@ -279,6 +281,54 @@ def test_address_conflict_latest_wins_moves_address_and_emits_for_both():
     assert registry.address_index()[_key(V4_A)] is host_b
     assert registry.get_by_address(V6_A) is host_a
 
+
+def test_stale_observation_does_not_steal_address_from_newer_owner():
+    registry = HostRegistry()
+    listener = Recorder()
+    registry.add_listener(listener)
+
+    registry.observe(HostObservation(MAC_A, [V4_A], observed_at=100.0))
+    host_a = registry.get_by_mac(MAC_A)
+    before = len(listener.updates)
+
+    stale = registry.observe(HostObservation(MAC_B, [V4_A], observed_at=50.0))
+
+    # Owner keeps the address; the stale claimant gets no address and no conflict event.
+    assert registry.get_by_address(V4_A) is host_a
+    assert registry.address_index()[_key(V4_A)] is host_a
+    assert host_a.addresses == (V4_A,)
+    assert host_a.address_last_seen(V4_A) == 100.0
+    host_b = registry.get_by_mac(MAC_B)
+    assert host_b is not None
+    assert host_b.addresses == ()
+    assert stale.host is host_b
+    assert stale.new_addresses == ()
+    events = listener.updates[before:]
+    assert [event.host.mac for event in events] == [MAC_B]
+    assert all(event.host is not host_a for event in events)
+
+def test_equal_timestamp_observation_moves_address_to_incoming_host():
+    registry = HostRegistry()
+    registry.observe(HostObservation(MAC_A, [V4_A], observed_at=100.0))
+
+    registry.observe(HostObservation(MAC_B, [V4_A], observed_at=100.0))
+
+    assert registry.get_by_address(V4_A).mac == MAC_B
+
+def test_new_conflicting_host_emits_new_event():
+    registry = HostRegistry()
+    listener = Recorder()
+    registry.add_listener(listener)
+
+    registry.observe(HostObservation(MAC_A, [V4_A], observed_at=10.0))
+    before = len(listener.updates)
+
+    update = registry.observe(HostObservation(MAC_B, [V4_A], observed_at=20.0))
+
+    new_events = [e for e in listener.updates[before:] if e.kind is HostUpdateKind.NEW]
+    assert len(new_events) == 1
+    assert new_events[0].host.mac == MAC_B
+    assert new_events[0] is update
 
 def test_address_conflict_for_existing_host_updates_both_indexes():
     registry = HostRegistry()

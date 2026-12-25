@@ -210,31 +210,49 @@ class HostRegistry:
                 old_snapshot = tuple(host.addresses)
 
             assert host is not None
-            conflicts: list[HostUpdate] = []
+
+            # Compute phase: decide ownership moves without touching state.
+            # An address moves only when the incoming observation is not older
+            # than the current owner's observation of it (equal time moves).
+            claimed: list[HostAddress] = []
+            evicted: dict[str, list[HostAddress]] = {}
             for address in obs.addresses:
-                key = _key_for_address(address)
-                owner_mac = self._owners.get(key)
+                owner_mac = self._owners.get(_key_for_address(address))
                 if owner_mac is None or owner_mac == mac:
+                    claimed.append(address)
                     continue
                 previous = self._hosts.get(owner_mac)
-                if previous is not None:
-                    previous_before = tuple(previous.addresses)
-                    previous.remove_addresses((address,), now)
-                    previous_after = tuple(previous.addresses)
-                    if previous_after != previous_before:
-                        conflicts.append(
-                            HostUpdate(
-                                HostUpdateKind.ADDRESSES,
-                                previous,
-                                previous_before,
-                                previous_after,
-                                reason="address_conflict",
-                            )
-                        )
-                self._owners.pop(key, None)
+                if previous is None:
+                    claimed.append(address)
+                    continue
+                owner_seen = previous.address_last_seen(address)
+                if owner_seen is not None and now < owner_seen:
+                    continue  # stale claim: owner keeps the address
+                claimed.append(address)
+                evicted.setdefault(owner_mac, []).append(address)
 
-            host.add_addresses(obs.addresses, now)
-            for address in obs.addresses:
+            # Mutate phase.
+            conflicts: list[HostUpdate] = []
+            for owner_mac, addresses in evicted.items():
+                previous = self._hosts[owner_mac]
+                previous_before = tuple(previous.addresses)
+                previous.remove_addresses(addresses, now)
+                previous_after = tuple(previous.addresses)
+                if previous_after != previous_before:
+                    conflicts.append(
+                        HostUpdate(
+                            HostUpdateKind.ADDRESSES,
+                            previous,
+                            previous_before,
+                            previous_after,
+                            reason="address_conflict",
+                        )
+                    )
+            for address in claimed:
+                self._owners.pop(_key_for_address(address), None)
+
+            host.add_addresses(claimed, now)
+            for address in claimed:
                 self._owners[_key_for_address(address)] = mac
             if is_new:
                 self._hosts[mac] = host
@@ -251,12 +269,8 @@ class HostRegistry:
 
             new_snapshot = tuple(host.addresses)
             if is_new:
-                if conflicts:
-                    kind = HostUpdateKind.ADDRESSES
-                    reason = "address_conflict"
-                else:
-                    kind = HostUpdateKind.NEW
-                    reason = "observed"
+                kind = HostUpdateKind.NEW
+                reason = "address_conflict" if conflicts else "observed"
                 old_for_primary = ()
             elif new_snapshot != old_snapshot:
                 kind = HostUpdateKind.ADDRESSES
