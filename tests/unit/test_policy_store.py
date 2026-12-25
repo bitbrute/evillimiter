@@ -5,6 +5,7 @@ import stat
 
 import pytest
 
+from evillimiter.networking.errors import PolicyApplyError
 from evillimiter.networking.policy_model import (
     Direction,
     LimitProfile,
@@ -66,21 +67,11 @@ def _data():
     )
 
 
-def _rate_value(data):
-    # BitRate has no __eq__; compare by value.
-    return [
-        (b.mac, b.dhcp_hash, b.direction, b.spec.kind, b.spec.rate and b.spec.rate.rate,
-         b.spec.profile, b.spec.expires_at, b.spec.quota_bytes, b.spec.schedule,
-         b.created_at, b.updated_at)
-        for b in data.bindings
-    ], data.groups, data.whitelist
-
-
 def test_round_trip_all_fields(tmp_path):
     store = PolicyStore(tmp_path / "state")
     store.save(_data())
     loaded = store.load()
-    assert _rate_value(loaded) == _rate_value(_data())
+    assert loaded.bindings == _data().bindings
     assert loaded.groups == _data().groups
     assert loaded.whitelist == _data().whitelist
 
@@ -176,16 +167,105 @@ def test_corrupt_json_is_renamed_and_loads_empty(tmp_path, caplog):
     assert caplog.records
 
 
-def test_unknown_schema_version_is_renamed_not_overwritten(tmp_path, caplog):
+def test_unknown_schema_version_raises_and_leaves_file(tmp_path):
     payload = {"schema_version": 99, "bindings": [], "groups": {}, "whitelist": []}
-    (tmp_path / "policy.json").write_text(json.dumps(payload))
+    raw = json.dumps(payload).encode()
+    (tmp_path / "policy.json").write_bytes(raw)
+    with pytest.raises(PolicyApplyError):
+        PolicyStore(tmp_path).load()
+    assert (tmp_path / "policy.json").read_bytes() == raw
+    assert not any(p.name.startswith("policy.json.corrupt-") for p in tmp_path.iterdir())
+
+
+def test_non_utf8_policy_is_quarantined(tmp_path, caplog):
+    (tmp_path / "policy.json").write_bytes(b"\xff\xfe{")
     with caplog.at_level(logging.WARNING):
-        data = PolicyStore(tmp_path).load()
-    assert data == PolicyStoreData()
+        assert PolicyStore(tmp_path).load() == PolicyStoreData()
     assert not (tmp_path / "policy.json").exists()
-    corrupt = [p for p in tmp_path.iterdir() if p.name.startswith("policy.json.corrupt-")]
-    assert len(corrupt) == 1
-    assert json.loads(corrupt[0].read_text()) == payload
+    assert any(p.name.startswith("policy.json.corrupt-") for p in tmp_path.iterdir())
+
+
+def test_non_utf8_audit_line_is_skipped(tmp_path):
+    store = PolicyStore(tmp_path)
+    store.append_audit({"event": "a", "seq": 1})
+    with open(tmp_path / "audit.jsonl", "ab") as fh:
+        fh.write(b"\xff\xfe\n")
+    store.append_audit({"event": "b", "seq": 2})
+    assert [e["seq"] for e in store.read_audit(10)] == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "groups, whitelist, bindings",
+    [
+        ({"kids": "aa:bb"}, [], []),
+        ({"kids": [1]}, [], []),
+        ({}, {}, []),
+        ({}, [], {}),
+        ({}, [], "x"),
+        ({}, [{"kind": "mac"}], []),
+    ],
+)
+def test_malformed_shape_is_treated_as_corrupt(tmp_path, groups, whitelist, bindings):
+    payload = {
+        "schema_version": 1,
+        "bindings": bindings,
+        "groups": groups,
+        "whitelist": whitelist,
+    }
+    (tmp_path / "policy.json").write_text(json.dumps(payload))
+    assert PolicyStore(tmp_path).load() == PolicyStoreData()
+    assert any(p.name.startswith("policy.json.corrupt-") for p in tmp_path.iterdir())
+
+
+def test_float_rate_is_rejected_as_corrupt(tmp_path):
+    binding = {
+        "mac": MAC,
+        "dhcp_hash": None,
+        "direction": 1,
+        "spec": {
+            "kind": "limit",
+            "rate": 1500.5,
+            "profile": "shape",
+            "expires_at": None,
+            "quota_bytes": None,
+            "schedule": None,
+        },
+        "created_at": 1.0,
+        "updated_at": 1.0,
+    }
+    payload = {"schema_version": 1, "bindings": [binding], "groups": {}, "whitelist": []}
+    (tmp_path / "policy.json").write_text(json.dumps(payload))
+    assert PolicyStore(tmp_path).load() == PolicyStoreData()
+    assert any(p.name.startswith("policy.json.corrupt-") for p in tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("bad", ["AA:BB:CC:DD:EE:01", "aa-bb-cc-dd-ee-01", "aa:bb:cc:dd:ee", "aa:bb:cc:dd:ee:0g", "router"])
+def test_rejects_non_canonical_mac_whitelist(bad):
+    with pytest.raises(ValueError):
+        WhitelistEntry("mac", bad)
+
+
+def test_bad_whitelist_mac_in_file_is_corrupt(tmp_path):
+    payload = {
+        "schema_version": 1,
+        "bindings": [],
+        "groups": {},
+        "whitelist": [{"kind": "mac", "value": "not-a-mac"}],
+    }
+    (tmp_path / "policy.json").write_text(json.dumps(payload))
+    assert PolicyStore(tmp_path).load() == PolicyStoreData()
+    assert any(p.name.startswith("policy.json.corrupt-") for p in tmp_path.iterdir())
+
+
+def test_quarantine_rename_failure_returns_empty(tmp_path, monkeypatch, caplog):
+    (tmp_path / "policy.json").write_text("{not json")
+
+    def boom(src, dst):
+        raise OSError("denied")
+
+    monkeypatch.setattr(os, "replace", boom)
+    with caplog.at_level(logging.WARNING):
+        assert PolicyStore(tmp_path).load() == PolicyStoreData()
     assert caplog.records
 
 

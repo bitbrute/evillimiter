@@ -27,6 +27,7 @@ from evillimiter.networking.policy_model import (
     PolicySpec,
     ScheduleWindow,
 )
+from evillimiter.networking.errors import PolicyApplyError
 from evillimiter.networking.utils import BitRate
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,7 @@ AUDIT_FILE = "audit.jsonl"
 
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _WHITELIST_KINDS = ("mac", "ip", "fingerprint")
+_MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 
 
 def _canonical_hash(value: Any) -> None:
@@ -56,6 +58,9 @@ class WhitelistEntry:
             raise ValueError("whitelist value must be non-empty text")
         if self.kind == "fingerprint":
             _canonical_hash(self.value)
+        elif self.kind == "mac":
+            if _MAC_RE.fullmatch(self.value) is None:
+                raise ValueError(f"whitelist MAC must be lowercase aa:bb:cc:dd:ee:ff: {self.value!r}")
         elif self.kind == "ip":
             try:
                 ipaddress.ip_address(self.value)
@@ -124,8 +129,8 @@ def _spec_to_dict(spec: PolicySpec) -> dict[str, Any]:
 def _spec_from_dict(raw: dict) -> PolicySpec:
     rate = raw["rate"]
     if rate is not None:
-        if isinstance(rate, bool) or not isinstance(rate, (int, float)):
-            raise ValueError("rate must be a number of bits per second")
+        if isinstance(rate, bool) or not isinstance(rate, int):
+            raise ValueError("rate must be an integer number of bits per second")
         rate = BitRate(rate)
     schedule = None
     if raw["schedule"] is not None:
@@ -183,11 +188,20 @@ def _data_from_dict(raw: Any) -> PolicyStoreData:
     if not isinstance(raw, dict):
         raise ValueError("policy file must be a JSON object")
     if raw.get("schema_version") != SCHEMA_VERSION:
-        raise ValueError(f"unsupported schema_version: {raw.get('schema_version')!r}")
+        raise PolicyApplyError(
+            f"unsupported policy schema_version: {raw.get('schema_version')!r}"
+        )
+    for key in ("bindings", "whitelist"):
+        if not isinstance(raw[key], list):
+            raise ValueError(f"{key} must be a list")
+    if not isinstance(raw["groups"], dict):
+        raise ValueError("groups must be an object")
+    groups: dict[str, frozenset[str]] = {}
+    for name, members in raw["groups"].items():
+        if not isinstance(members, list) or not all(isinstance(m, str) for m in members):
+            raise ValueError(f"group {name!r} must be a list of strings")
+        groups[name] = frozenset(members)
     bindings = tuple(_binding_from_dict(b) for b in raw["bindings"])
-    groups = {
-        name: frozenset(members) for name, members in raw["groups"].items()
-    }
     whitelist = tuple(WhitelistEntry(e["kind"], e["value"]) for e in raw["whitelist"])
     return PolicyStoreData(bindings=bindings, groups=groups, whitelist=whitelist)
 
@@ -227,18 +241,26 @@ class PolicyStore:
     def load(self) -> PolicyStoreData:
         path = self.policy_path
         try:
-            text = path.read_text()
+            raw_bytes = path.read_bytes()
         except FileNotFoundError:
             return PolicyStoreData()
         try:
-            return _data_from_dict(json.loads(text))
+            return _data_from_dict(json.loads(raw_bytes.decode("utf-8")))
+        except PolicyApplyError:
+            raise
         except (ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
             self._quarantine(path, exc)
             return PolicyStoreData()
 
     def _quarantine(self, path: Path, reason: Exception) -> None:
         target = path.with_name(f"{path.name}.corrupt-{time.time_ns()}")
-        os.replace(path, target)
+        try:
+            os.replace(path, target)
+        except OSError as exc:
+            logger.warning(
+                "policy store %s unreadable (%s); quarantine failed: %s", path, reason, exc
+            )
+            return
         logger.warning(
             "policy store %s unreadable (%s); moved to %s", path, reason, target
         )
@@ -285,14 +307,14 @@ class PolicyStore:
         if limit <= 0:
             return []
         try:
-            text = self.audit_path.read_text()
+            raw_bytes = self.audit_path.read_bytes()
         except FileNotFoundError:
             return []
         # ponytail: whole file read; add tail-seek when the audit log grows large.
         recent: deque[dict] = deque(maxlen=limit)
-        for line in text.splitlines():
+        for line in raw_bytes.splitlines():
             try:
-                entry = json.loads(line)
+                entry = json.loads(line.decode("utf-8"))
             except ValueError:
                 continue
             if isinstance(entry, dict):

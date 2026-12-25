@@ -115,6 +115,14 @@ class BitRate(object):
     def __init__(self, rate=0):
         self.rate = rate
 
+    def __eq__(self, other):
+        if not isinstance(other, BitRate):
+            return NotImplemented
+        return self.rate == other.rate
+
+    def __hash__(self):
+        return hash(self.rate)
+
     def __repr__(self):
         return self.__str__()
 
