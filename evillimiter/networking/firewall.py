@@ -194,9 +194,12 @@ class IpSetFirewallBackend(FirewallBackend):
                 raise self._fail(f"checking {binary} rule", check)
             result = self._run((binary, "-A", CHAIN, *match))
             if not result.ok:
+                failures: list[str] = []
                 for done in reversed(added):
-                    self._run((done[0], "-D", CHAIN, *done[1:]))
-                raise self._fail(f"adding {binary} rule", result)
+                    undo = self._run((done[0], "-D", CHAIN, *done[1:]))
+                    if not undo.ok:
+                        failures.append(f"could not undo {' '.join((done[0], '-D', CHAIN, *done[1:]))}")
+                raise self._rolled_back(f"adding {binary} rule", result, failures)
             added.append(spec)
 
     def remove_owned_rules(self) -> None:

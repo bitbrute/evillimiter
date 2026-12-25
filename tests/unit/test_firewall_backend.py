@@ -370,3 +370,18 @@ def test_sequential_removal_failure_undoes_prior_adds():
         ])
     argvs = _argvs(runner)
     assert argvs[-1][1] == "-D" and "192.168.1.20" in argvs[-1]
+
+
+def test_ensure_rules_second_add_fails_and_undo_fails_is_partial_rollback():
+    runner = FakeCommandRunner()
+    runner.fail_on(lambda c: c.argv[1] == "-C", ABSENT_RULE)
+    # first -A (tcp reset, OUT4 src) succeeds, second -A (generic) fails,
+    # then the undo -D of the first rule also fails.
+    runner.fail_on(
+        lambda c: c.argv[1] == "-A" and "--reject-with" not in c.argv and c.argv[0] == "iptables",
+        FAIL,
+    )
+    runner.fail_on(lambda c: c.argv[1] == "-D", FAIL)
+    with pytest.raises(PolicyApplyError, match="partial rollback") as info:
+        IpSetFirewallBackend(runner).ensure_rules()
+    assert "rolled back" not in str(info.value)
