@@ -96,7 +96,9 @@ class FakeTc:
         self.removed: list[tuple] = []
         self.in_use: set[int] = set()
         self.fail_add = lambda limit_id, addresses, direction: False
+        self.fail_remove = False
         self.ensure_calls = 0
+        self.root_cleaned = False
 
     def ensure_root(self) -> None:
         self.ensure_calls += 1
@@ -120,6 +122,8 @@ class FakeTc:
         self.added.append((limit_id, tuple(a.address for a in addresses), direction, rate.rate, profile))
 
     def remove_shape(self, limit_id, addresses, direction, profile) -> None:
+        if self.fail_remove:
+            raise RuntimeError("tc delete timed out after argv 2 of 4")
         self.removed.append((limit_id, tuple(a.address for a in addresses), direction))
         self.release_id(limit_id)
 
@@ -363,3 +367,50 @@ def test_cleanup_removes_shapes_rules_and_sets(limiter, fw, tc):
     assert fw.sets_destroyed == 1
     assert limiter.state(limited) == HostKernelState()
     assert limiter.state(blocked) == HostKernelState()
+    assert tc.root_cleaned is True
+
+
+# -- fix round 1: mixed directions, partial removal, duplicate edits ---------
+
+def test_mixed_direction_limit_then_block_does_not_readd_upload_shape(limiter, fw, tc):
+    h = host(1, v4("10.0.0.2"))
+    limiter.apply(h, Direction.OUTGOING, LIMIT)
+    upload_id = limiter.state(h).upload.limit_id
+    limiter.apply(h, Direction.INCOMING, BLOCK)
+    assert len(tc.added) == 1
+    assert tc.removed == []
+    assert tc.in_use == {upload_id}
+    assert limiter.state(h).upload.limit_id == upload_id
+
+
+def test_mixed_direction_both_limited_then_clear_one_releases_only_that_shape(limiter, tc):
+    h = host(1, v4("10.0.0.2"))
+    limiter.apply(h, Direction.OUTGOING, LIMIT)
+    limiter.apply(h, Direction.INCOMING, LIMIT)
+    assert len(tc.added) == 2
+    up = limiter.state(h).upload.limit_id
+    down = limiter.state(h).download.limit_id
+    assert up != down
+    limiter.clear(h, Direction.OUTGOING)
+    assert [r[0] for r in tc.removed] == [up]
+    assert tc.in_use == {down}
+    assert limiter.state(h).download.limit_id == down
+
+
+def test_partial_remove_raises_state_unknown_and_keeps_state(limiter, tc):
+    h = host(1, v4("10.0.0.2"))
+    limiter.apply(h, Direction.OUTGOING, LIMIT)
+    before = limiter.state(h)
+    tc.fail_remove = True
+    with pytest.raises(PolicyApplyError, match="^state unknown: removing replaced limit failed"):
+        limiter.clear(h, Direction.OUTGOING)
+    assert limiter.state(h) == before
+
+
+def test_duplicate_host_in_batch_rejected_before_any_command(limiter, fw, tc):
+    h = host(1, v4("10.0.0.2"))
+    with pytest.raises(ValueError, match="duplicate"):
+        limiter.apply_many([h, h], Direction.OUTGOING, LIMIT)
+    assert tc.added == []
+    assert fw.batches == []
+    assert limiter.state(h) == HostKernelState()

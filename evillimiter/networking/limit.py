@@ -125,6 +125,10 @@ class Limiter:
         if not isinstance(spec, PolicySpec):
             raise TypeError("spec must be a PolicySpec")
         directions = _directions(direction)
+        macs = [host.mac for host in hosts]
+        duplicates = sorted({m for m in macs if macs.count(m) > 1})
+        if duplicates:
+            raise ValueError(f"duplicate host in batch: {', '.join(duplicates)}")
         edits = []
         for host in hosts:
             if spec.kind is PolicyKind.NONE:
@@ -202,8 +206,9 @@ class Limiter:
     def _transact(self, edits) -> None:
         if not edits:
             return
-        # Pure planning: final policy per (mac, direction) and the replaced old slots.
+        # Pure planning: final policy per (mac, direction); only changed slots touch the kernel.
         planned: dict[str, HostKernelState] = {}
+        changed: list[tuple[str, Direction, Optional[AppliedPolicy]]] = []
         replaced: list[tuple[str, Direction, AppliedPolicy]] = []
         for mac, d, new in edits:
             current = planned.get(mac, self._states.get(mac, HostKernelState()))
@@ -215,28 +220,29 @@ class Limiter:
             if old is not None and old.kind is PolicyKind.LIMIT:
                 replaced.append((mac, d, old))
             planned[mac] = current.with_slot(d, new)
+            changed.append((mac, d, new))
         if not planned:
             return
 
         added: list[tuple[int, list[HostAddress], Direction, object, LimitProfile]] = []
         new_states = dict(self._states)
+        changes: list[MembershipChange] = []
         try:
-            # 1. allocate and add new tc shapes (rolled back on failure)
-            for mac, st in planned.items():
-                for d in _SINGLE:
-                    policy = st.slot(d)
-                    if policy is None or policy.kind is not PolicyKind.LIMIT:
-                        continue
-                    limit_id = self._tc.allocate_id()
-                    addresses = _sorted_addresses(policy.addresses)
-                    try:
-                        self._tc.add_shape(limit_id, addresses, d, policy.rate, policy.profile)
-                    except Exception:
-                        self._tc.release_id(limit_id)
-                        raise
-                    added.append((limit_id, addresses, d, policy.rate, policy.profile))
-                    st = st.with_slot(d, dataclasses.replace(policy, limit_id=limit_id))
-                    planned[mac] = st
+            # 1. allocate and add shapes only for changed LIMIT slots (rolled back on failure)
+            for mac, d, policy in changed:
+                if policy is None or policy.kind is not PolicyKind.LIMIT:
+                    continue
+                limit_id = self._tc.allocate_id()
+                addresses = _sorted_addresses(policy.addresses)
+                try:
+                    self._tc.add_shape(limit_id, addresses, d, policy.rate, policy.profile)
+                except Exception:
+                    self._tc.release_id(limit_id)
+                    raise
+                added.append((limit_id, addresses, d, policy.rate, policy.profile))
+                planned[mac] = planned[mac].with_slot(
+                    d, dataclasses.replace(policy, limit_id=limit_id)
+                )
             for mac, st in planned.items():
                 new_states[mac] = st
             new_states = {mac: st for mac, st in new_states.items() if not st.empty}
@@ -249,7 +255,7 @@ class Limiter:
             undo_failures = self._unwind_shapes(added)
             raise self._wrap("policy apply", exc, undo_failures) from exc
 
-        # 3. remove replaced tc shapes; on failure revert membership and new shapes
+        # 3. remove replaced shapes; a failed removal leaves kernel state unknown
         try:
             for mac, d, old in replaced:
                 self._tc.remove_shape(old.limit_id, _sorted_addresses(old.addresses), d, old.profile)
@@ -261,7 +267,11 @@ class Limiter:
                     self._firewall.apply_membership(inverse)
                 except Exception as undo_exc:
                     undo_failures.append(f"membership revert failed: {undo_exc}")
-            raise self._wrap("removing replaced limit", exc, undo_failures) from exc
+            detail = "; ".join(undo_failures)
+            raise PolicyApplyError(
+                f"state unknown: removing replaced limit failed: {exc}"
+                + (f"; {detail}" if detail else "")
+            ) from exc
 
         self._states = new_states
 
