@@ -109,6 +109,14 @@ class FakeResponse:
         return self._body if amt is None else self._body[:amt]
 
 
+class FakeSock:
+    def __init__(self) -> None:
+        self.timeouts: list[float] = []
+
+    def settimeout(self, value) -> None:
+        self.timeouts.append(value)
+
+
 class FakeConnection:
     instances: list["FakeConnection"] = []
     status = 200
@@ -122,7 +130,7 @@ class FakeConnection:
         FakeConnection.instances.append(self)
 
     def connect(self):
-        pass
+        self.sock = FakeSock()
 
     def request(self, method, url, headers=None):
         self.url = url
@@ -203,6 +211,57 @@ def test_safe_fetcher_total_deadline_on_slow_drip(monkeypatch):
     assert elapsed < 1.0
 
 
+class SlowConnectConnection(FakeConnection):
+    def connect(self):
+        time.sleep(0.6)  # ignores timeout; must still count against the total
+        self.sock = FakeSock()
+
+
+class SlowHeaderConnection(FakeConnection):
+    def getresponse(self):
+        time.sleep(0.7)  # header phase blocks past the deadline
+        return FakeResponse(200, b"<root/>")
+
+
+class EofAfterDeadlineResponse:
+    status = 200
+
+    def __init__(self) -> None:
+        self._sent = False
+
+    def read1(self, n: int = 65536) -> bytes:
+        if not self._sent:
+            self._sent = True
+            return b"<friendlyName>Half"
+        time.sleep(0.6)  # abort-like: deadline passes, then EOF
+        return b""
+
+
+class EofAfterDeadlineConnection(FakeConnection):
+    def getresponse(self):
+        return EofAfterDeadlineResponse()
+
+
+@pytest.mark.parametrize(
+    "conn_cls",
+    [SlowConnectConnection, SlowHeaderConnection, EofAfterDeadlineConnection],
+)
+def test_safe_fetcher_total_deadline_covers_connect_header_body(monkeypatch, conn_cls):
+    monkeypatch.setattr(http.client, "HTTPConnection", conn_cls)
+    started = time.monotonic()
+    body = safe_http_fetcher("http://10.0.0.5/desc.xml", "10.0.0.5", timeout=0.5)
+    elapsed = time.monotonic() - started
+    assert body is None  # never a partial body as success after the deadline
+    assert elapsed < 1.5
+
+
+def test_safe_fetcher_connect_and_request_get_remaining_budget(fake_conn):
+    fake_conn.body = b"<root/>"
+    assert safe_http_fetcher("http://10.0.0.5/d.xml", "10.0.0.5", timeout=0.5)
+    sock_timeouts = fake_conn.instances[0].sock.timeouts
+    assert sock_timeouts and all(0 < t <= 0.5 for t in sock_timeouts)
+
+
 def test_safe_fetcher_truncates_body(fake_conn):
     fake_conn.body = b"a" * 200_000
     body = safe_http_fetcher("http://10.0.0.5/desc.xml", "10.0.0.5")
@@ -214,7 +273,7 @@ def test_safe_fetcher_returns_body_for_private_host(fake_conn):
     fake_conn.body = b"<friendlyName>TV</friendlyName>"
     body = safe_http_fetcher("http://10.0.0.5:1900/desc.xml", "10.0.0.5", timeout=0.5)
     assert body == "<friendlyName>TV</friendlyName>"
-    assert fake_conn.instances[0].timeout == 0.5
+    assert 0.4 < fake_conn.instances[0].timeout <= 0.5
 
 
 # --- parse_upnp_model -------------------------------------------------------

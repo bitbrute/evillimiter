@@ -76,44 +76,54 @@ def safe_http_fetcher(
 
     deadline = time.monotonic() + timeout
     conn = http.client.HTTPConnection(str(target), port, timeout=timeout)
-    # Watchdog: enforces a TOTAL deadline even when a peer drips bytes slowly
-    # (per-socket-op timeouts alone would let each recv reset the clock).
-    watchdog = threading.Timer(timeout, _abort_connection, (conn,))
-    watchdog.daemon = True
-    watchdog.start()
     try:
+        # Every phase (connect, request, header, each body read) gets the
+        # remaining budget of one TOTAL deadline, applied to the socket.
+        conn.timeout = _remaining(deadline)
+        conn.connect()
+        _budget(conn.sock, deadline)
         conn.request(
             "GET",
             path,
             headers={"Host": f"{target}:{port}", "Connection": "close"},
         )
+        _budget(conn.sock, deadline)
         response = conn.getresponse()
         if response.status != 200:
             return None
         body = bytearray()
         while len(body) < max_bytes:
+            _budget(conn.sock, deadline)
+            chunk = response.read1(min(8192, max_bytes - len(body)))
+            # EOF or a read that ran past the deadline must not look like a
+            # complete document: a partial body is never returned as success.
             if time.monotonic() >= deadline:
                 return None
-            chunk = response.read1(min(8192, max_bytes - len(body)))
             if not chunk:
                 break
             body += chunk
-    except (OSError, http.client.HTTPException):
+    except (OSError, http.client.HTTPException, _DeadlineExceeded):
         return None
     finally:
-        watchdog.cancel()
         conn.close()
     return bytes(body).decode("utf-8", errors="replace")
 
 
-def _abort_connection(conn: http.client.HTTPConnection) -> None:
-    sock = getattr(conn, "sock", None)
+class _DeadlineExceeded(Exception):
+    pass
+
+
+def _remaining(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise _DeadlineExceeded()
+    return left
+
+
+def _budget(sock: Any, deadline: float) -> None:
     if sock is None:
-        return
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
+        raise _DeadlineExceeded()
+    sock.settimeout(_remaining(deadline))
 
 
 def _sanitize(raw: str) -> Optional[str]:
