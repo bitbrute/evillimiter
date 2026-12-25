@@ -1,4 +1,4 @@
-import evillimiter.console.shell as shell
+import evillimiter.console.shell_optimized as shell
 
 BROADCAST = 'ff:ff:ff:ff:ff:ff'
 
