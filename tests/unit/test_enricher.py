@@ -98,6 +98,12 @@ class FakeResponse:
     def __init__(self, status: int, body: bytes) -> None:
         self.status = status
         self._body = body
+        self._pos = 0
+
+    def read1(self, n: int = 65536) -> bytes:
+        chunk = self._body[self._pos : self._pos + n]
+        self._pos += len(chunk)
+        return chunk
 
     def read(self, amt: int | None = None) -> bytes:
         return self._body if amt is None else self._body[:amt]
@@ -107,12 +113,16 @@ class FakeConnection:
     instances: list["FakeConnection"] = []
     status = 200
     body = b"<root/>"
+    sock = None
 
     def __init__(self, host, port=None, timeout=None, **_):
         self.host = host
         self.port = port
         self.timeout = timeout
         FakeConnection.instances.append(self)
+
+    def connect(self):
+        pass
 
     def request(self, method, url, headers=None):
         self.url = url
@@ -122,6 +132,27 @@ class FakeConnection:
 
     def close(self):
         pass
+
+
+class FakeDripResponse:
+    """Slow-drip body: each read blocks ~10 ms for one byte, forever."""
+
+    status = 200
+
+    def read1(self, n: int = 65536) -> bytes:
+        time.sleep(0.01)
+        return b"a"
+
+    def read(self, amt: int | None = None) -> bytes:
+        # Blocking-style read loops until amt bytes; capped so red tests end.
+        for _ in range(min(amt or 500, 500)):
+            time.sleep(0.01)
+        return b"a" * 500
+
+
+class FakeDripConnection(FakeConnection):
+    def getresponse(self):
+        return FakeDripResponse()
 
 
 @pytest.fixture
@@ -140,6 +171,10 @@ def fake_conn(monkeypatch):
         ("file:///etc/passwd", "10.0.0.5"),
         ("http://10.0.0.6/desc.xml", "10.0.0.5"),  # host != sender
         ("http://8.8.8.8/desc.xml", "8.8.8.8"),  # public
+        ("http://0.0.0.0/desc.xml", "0.0.0.0"),  # unspecified
+        ("http://224.0.0.1/desc.xml", "224.0.0.1"),  # multicast
+        ("http://[fe80::1]/desc.xml", "fe80::1"),  # IPv6 literal, link-local
+        ("http://[::1]/desc.xml", "::1"),  # IPv6 literal, loopback
         ("http://10.0.0.5\r\nX: y/desc.xml", "10.0.0.5"),  # header injection
     ],
 )
@@ -157,6 +192,15 @@ def test_safe_fetcher_allows_loopback_and_link_local(fake_conn, sender):
 def test_safe_fetcher_rejects_redirect(fake_conn):
     fake_conn.status = 302
     assert safe_http_fetcher("http://10.0.0.5/desc.xml", "10.0.0.5") is None
+
+
+def test_safe_fetcher_total_deadline_on_slow_drip(monkeypatch):
+    monkeypatch.setattr(http.client, "HTTPConnection", FakeDripConnection)
+    started = time.monotonic()
+    body = safe_http_fetcher("http://10.0.0.5/desc.xml", "10.0.0.5", timeout=0.2)
+    elapsed = time.monotonic() - started
+    assert body is None
+    assert elapsed < 1.0
 
 
 def test_safe_fetcher_truncates_body(fake_conn):
@@ -185,6 +229,26 @@ def test_parse_upnp_model_prefers_friendly_name_and_strips_controls():
 def test_parse_upnp_model_falls_back_to_model_and_caps_length():
     body = "<root><modelName>" + "X" * 500 + "</modelName></root>"
     assert parse_upnp_model(body) == "X" * 128
+
+
+def test_model_only_body_leaves_name_unset():
+    clock = FakeClock()
+    registry = make_registry(clock)
+    bus = FakePacketBus()
+    enricher = make_enricher(
+        bus,
+        registry,
+        clock,
+        fetcher=lambda loc, ip: "<root><modelName>RouterX</modelName></root>",
+    )
+    enricher.start()
+    enricher.set_active(True)
+    bus.emit(ssdp_frame(IP_A, "http://192.168.1.10/desc.xml"))
+    wait_for(lambda: registry.get_by_mac(MAC_A).fingerprint is not None)
+    enricher.stop()
+    host = registry.get_by_mac(MAC_A)
+    assert host.name is None
+    assert host.fingerprint.upnp_model == "RouterX"
 
 
 def test_parse_upnp_model_none_when_missing():
@@ -266,18 +330,19 @@ def test_ssdp_fetch_sets_name_and_upnp_model():
     assert calls == [("http://192.168.1.10/desc.xml", IP_A)]
 
 
-def test_ssdp_concurrency_bounded_to_two():
+def test_ssdp_saturation_drops_and_bounds_concurrency():
     clock = FakeClock()
     registry = make_registry(clock)
     bus = FakePacketBus()
     lock = threading.Lock()
+    release = threading.Event()
     state = {"current": 0, "max": 0, "done": 0}
 
     def fetcher(location, sender_ip):
         with lock:
             state["current"] += 1
             state["max"] = max(state["max"], state["current"])
-        time.sleep(0.05)
+        release.wait(2.0)
         with lock:
             state["current"] -= 1
             state["done"] += 1
@@ -288,9 +353,69 @@ def test_ssdp_concurrency_bounded_to_two():
     enricher.set_active(True)
     for idx in range(5):
         bus.emit(ssdp_frame(IP_A, f"http://192.168.1.10/desc{idx}.xml"))
-    wait_for(lambda: state["done"] == 5)
+    release.set()
+    wait_for(lambda: state["done"] == 2)
     enricher.stop()
     assert state["max"] <= 2
+    assert enricher.dropped_count == 3
+
+
+def test_dropped_location_is_not_cached_and_can_retry():
+    clock = FakeClock()
+    registry = make_registry(clock)
+    bus = FakePacketBus()
+    release = threading.Event()
+    seen = []
+
+    def fetcher(location, sender_ip):
+        seen.append(location)
+        release.wait(2.0)
+        return None
+
+    enricher = make_enricher(bus, registry, clock, fetcher=fetcher)
+    enricher.start()
+    enricher.set_active(True)
+    first = "http://192.168.1.10/a.xml"
+    bus.emit(ssdp_frame(IP_A, "http://192.168.1.10/b.xml"))
+    bus.emit(ssdp_frame(IP_A, "http://192.168.1.10/c.xml"))
+    bus.emit(ssdp_frame(IP_A, first))  # saturated -> dropped
+    release.set()
+    wait_for(lambda: len(seen) == 2)
+    wait_for(lambda: enricher._inflight == 0)
+    bus.emit(ssdp_frame(IP_A, first))  # slots free again -> fetched
+    wait_for(lambda: first in seen)
+    enricher.stop()
+    assert enricher.dropped_count == 1
+
+
+def test_stale_cache_entries_are_pruned():
+    clock = FakeClock()
+    registry = make_registry(clock)
+    bus = FakePacketBus()
+    enricher = make_enricher(bus, registry, clock, fetcher=lambda loc, ip: None)
+    enricher.start()
+    enricher.set_active(True)
+    bus.emit(ssdp_frame(IP_A, "http://192.168.1.10/old.xml"))
+    wait_for(lambda: enricher._inflight == 0)
+    clock.now += 601.0
+    bus.emit(ssdp_frame(IP_A, "http://192.168.1.10/new.xml"))
+    time.sleep(0.05)
+    enricher.stop()
+    assert list(enricher._cache) == ["http://192.168.1.10/new.xml"]
+
+
+def test_cache_not_written_when_submit_fails():
+    clock = FakeClock()
+    registry = make_registry(clock)
+    bus = FakePacketBus()
+    enricher = make_enricher(bus, registry, clock, fetcher=lambda loc, ip: None)
+    enricher.start()
+    enricher.set_active(True)
+    enricher._pool.shutdown(wait=False)
+    location = "http://192.168.1.10/desc.xml"
+    bus.emit(ssdp_frame(IP_A, location))
+    assert location not in enricher._cache
+    assert enricher._inflight == 0
 
 
 def test_ssdp_cache_prevents_refetch_until_ttl():

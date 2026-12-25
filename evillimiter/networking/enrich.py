@@ -33,6 +33,8 @@ _LOG_INTERVAL = 60.0
 
 
 def _is_allowed_target(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if ip.version != 4:
+        return False  # IPv6 literals are rejected outright (stricter than spec)
     if ip.is_unspecified or ip.is_multicast:
         return False
     return ip.is_private or ip.is_loopback or ip.is_link_local
@@ -72,7 +74,13 @@ def safe_http_fetcher(
     except (ValueError, TypeError):
         return None
 
+    deadline = time.monotonic() + timeout
     conn = http.client.HTTPConnection(str(target), port, timeout=timeout)
+    # Watchdog: enforces a TOTAL deadline even when a peer drips bytes slowly
+    # (per-socket-op timeouts alone would let each recv reset the clock).
+    watchdog = threading.Timer(timeout, _abort_connection, (conn,))
+    watchdog.daemon = True
+    watchdog.start()
     try:
         conn.request(
             "GET",
@@ -82,28 +90,57 @@ def safe_http_fetcher(
         response = conn.getresponse()
         if response.status != 200:
             return None
-        body = response.read(max_bytes)
+        body = bytearray()
+        while len(body) < max_bytes:
+            if time.monotonic() >= deadline:
+                return None
+            chunk = response.read1(min(8192, max_bytes - len(body)))
+            if not chunk:
+                break
+            body += chunk
     except (OSError, http.client.HTTPException):
         return None
     finally:
+        watchdog.cancel()
         conn.close()
-    return body.decode("utf-8", errors="replace")
+    return bytes(body).decode("utf-8", errors="replace")
 
 
-def parse_upnp_model(body: str) -> Optional[str]:
-    """Return a sanitized friendlyName (or modelName) from a UPnP description."""
-    if not isinstance(body, str):
-        return None
-    match = re.search(r"<friendlyName>(.*?)</friendlyName>", body, re.S | re.I)
-    if match is None:
-        match = re.search(r"<modelName>(.*?)</modelName>", body, re.S | re.I)
-    if match is None:
-        return None
-    text = re.sub(r"<[^>]*>", "", match.group(1))
+def _abort_connection(conn: http.client.HTTPConnection) -> None:
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def _sanitize(raw: str) -> Optional[str]:
+    text = re.sub(r"<[^>]*>", "", raw)
     text = re.sub(r"[\t\r\n]", " ", text)
     text = re.sub(r"[\x00-\x1f\x7f]", "", text)
     text = " ".join(text.split())[:_MAX_NAME].strip()
     return text or None
+
+
+def _upnp_tag(body: str, tag: str) -> Optional[str]:
+    match = re.search(rf"<{tag}>(.*?)</{tag}>", body, re.S | re.I)
+    return _sanitize(match.group(1)) if match else None
+
+
+def parse_upnp_friendly_name(body: str) -> Optional[str]:
+    """Return only the sanitized ``<friendlyName>`` (the host name source)."""
+    if not isinstance(body, str):
+        return None
+    return _upnp_tag(body, "friendlyName")
+
+
+def parse_upnp_model(body: str) -> Optional[str]:
+    """Return sanitized friendlyName, falling back to modelName (model only)."""
+    if not isinstance(body, str):
+        return None
+    return _upnp_tag(body, "friendlyName") or _upnp_tag(body, "modelName")
 
 
 def _encode_netbios_name(raw: bytes) -> bytes:
@@ -186,16 +223,19 @@ class HostEnricher:
         self._netbios: Callable[[str, float], Optional[str]] = (
             netbios_resolver or _nbstat_query
         )
+        self._max_fetch_workers = max(1, int(max_fetch_workers))
         self._max_netbios_workers = max(1, int(max_netbios_workers))
         self._cache_ttl = float(cache_ttl)
         self._clock = clock
         self._lock = threading.Lock()
         self._active = False
-        self._cache: dict[str, float] = {}
+        self._cache: dict[str, float] = {}  # location -> expiry (monotonic clock)
+        self._inflight = 0
+        self.dropped_count = 0
         self._last_error_log = float("-inf")
         self._subscription: Any = None
         self._pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=max(1, int(max_fetch_workers)),
+            max_workers=self._max_fetch_workers,
             thread_name_prefix="enrich-ssdp",
         )
 
@@ -231,34 +271,47 @@ class HostEnricher:
         with self._lock:
             if self._cache.get(location, float("-inf")) > now:
                 return
-            self._cache[location] = now + self._cache_ttl
+            if self._inflight >= self._max_fetch_workers:
+                self.dropped_count += 1  # bounded: drop when saturated
+                return
+            self._inflight += 1
         try:
             self._pool.submit(self._fetch, host.mac, location, sender_ip)
         except RuntimeError:  # pool shut down
+            with self._lock:
+                self._inflight -= 1
             return
+        with self._lock:  # cache only after a successful submit
+            self._cache = {k: v for k, v in self._cache.items() if v > now}
+            self._cache[location] = now + self._cache_ttl
 
     def _fetch(self, mac: str, location: str, sender_ip: str) -> None:
-        if not self._active:
-            return
         try:
-            body = self._fetcher(location, sender_ip)
-        except Exception as exc:  # never crash the worker
-            self._log_error("SSDP fetch from %s failed: %s", sender_ip, exc)
-            return
-        if not body or not self._active:
-            return
-        model = parse_upnp_model(body)
-        if model is None:
-            return
-        self._registry.observe(
-            HostObservation(
-                mac,
-                addresses=(HostAddress(4, sender_ip),),
-                name=model,
-                name_source=NameSource.SSDP,
-                fingerprint=HostFingerprint(upnp_model=model),
+            if not self._active:
+                return
+            try:
+                body = self._fetcher(location, sender_ip)
+            except Exception as exc:  # never crash the worker
+                self._log_error("SSDP fetch from %s failed: %s", sender_ip, exc)
+                return
+            if not body or not self._active:
+                return
+            model = parse_upnp_model(body)
+            if model is None:
+                return
+            friendly = parse_upnp_friendly_name(body)  # name: friendlyName only
+            self._registry.observe(
+                HostObservation(
+                    mac,
+                    addresses=(HostAddress(4, sender_ip),),
+                    name=friendly,
+                    name_source=NameSource.SSDP if friendly else None,
+                    fingerprint=HostFingerprint(upnp_model=model),
+                )
             )
-        )
+        finally:
+            with self._lock:
+                self._inflight -= 1
 
     def _log_error(self, message: str, *args: object) -> None:
         now = self._clock()
