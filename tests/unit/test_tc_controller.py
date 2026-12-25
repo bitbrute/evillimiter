@@ -108,10 +108,24 @@ def test_probe_absent_on_empty_json_list():
     assert TcController(IFACE, runner).probe_root() is RootState.ABSENT
 
 
-def test_probe_legacy_from_json_default_30():
-    runner = ScriptedRunner({PROBE: _qdisc_json(
-        {"kind": "htb", "handle": "1:", "root": True, "options": {"default": 30}})})
+def test_probe_legacy_from_real_json_hex_default_string():
+    # Real kernel output: htb default is stored as hex and printed as a string.
+    runner = ScriptedRunner({PROBE: CommandResult(0, json.dumps([
+        {"kind": "htb", "handle": "1:", "root": True,
+         "options": {"r2q": 10, "default": "0x30", "direct_packets_stat": 0}}]), "")})
     assert TcController(IFACE, runner).probe_root() is RootState.LEGACY
+
+
+def test_probe_legacy_from_json_int_default_30_still_accepted():
+    runner = ScriptedRunner({PROBE: _qdisc_json(
+        {"kind": "htb", "handle": "1:", "root": True, "options": {"default": "0x30"}})})
+    assert TcController(IFACE, runner).probe_root() is RootState.LEGACY
+
+
+def test_probe_foreign_json_hex_default_0x0_on_handle_1():
+    runner = ScriptedRunner({PROBE: CommandResult(0, json.dumps([
+        {"kind": "htb", "handle": "1:", "root": True, "options": {"default": "0x0"}}]), "")})
+    assert TcController(IFACE, runner).probe_root() is RootState.FOREIGN
 
 
 def test_probe_foreign_when_default_0_on_handle_1():
@@ -135,11 +149,30 @@ def test_probe_text_fallback_owned_when_json_unparseable():
     assert TcController(IFACE, runner).probe_root() is RootState.OWNED
 
 
-def test_probe_text_fallback_legacy_default_30():
+def test_probe_text_fallback_legacy_real_hex_default_0x30():
+    # Real kernel text output: "default 0x30" (hex), NOT 0x1e.
+    runner = ScriptedRunner({
+        PROBE: CommandResult(1, "", "no json"),
+        ("tc", "qdisc", "show", "dev", IFACE): CommandResult(
+            0, "qdisc htb 1: root refcnt 2 r2q 10 default 0x30 direct_packets_stat 0\n", ""),
+    })
+    assert TcController(IFACE, runner).probe_root() is RootState.LEGACY
+
+
+def test_probe_text_hex_default_0x1e_is_not_legacy():
     runner = ScriptedRunner({
         PROBE: CommandResult(1, "", "no json"),
         ("tc", "qdisc", "show", "dev", IFACE): CommandResult(
             0, "qdisc htb 1: root refcnt 2 r2q 10 default 0x1e\n", ""),
+    })
+    assert TcController(IFACE, runner).probe_root() is RootState.FOREIGN
+
+
+def test_probe_empty_json_list_falls_back_to_text_parse():
+    runner = ScriptedRunner({
+        PROBE: _qdisc_json(),
+        ("tc", "qdisc", "show", "dev", IFACE): CommandResult(
+            0, "qdisc htb 1: root refcnt 2 r2q 10 default 0x30\n", ""),
     })
     assert TcController(IFACE, runner).probe_root() is RootState.LEGACY
 
@@ -175,7 +208,7 @@ def test_ensure_root_foreign_raises_without_root_add():
 
 def test_ensure_root_legacy_raises_mentioning_flush_and_sends_nothing():
     runner = ScriptedRunner({PROBE: _qdisc_json(
-        {"kind": "htb", "handle": "1:", "root": True, "options": {"default": 30}})})
+        {"kind": "htb", "handle": "1:", "root": True, "options": {"default": "0x30"}})})
     with pytest.raises(PolicyApplyError, match="--flush"):
         TcController(IFACE, runner).ensure_root()
     assert not any("add" in a for a in _argvs(runner))
@@ -396,6 +429,13 @@ def test_remove_shape_order_filter_netem_class_mark():
     ]
 
 
+def test_remove_shape_failure_says_state_unknown():
+    runner = ScriptedRunner(fail_argv=lambda a: a[0] == "tc" and "class" in a and "del" in a)
+    with pytest.raises(PolicyApplyError, match="state unknown"):
+        TcController(IFACE, runner).remove_shape(
+            1, [V4], Direction.OUTGOING, LimitProfile.SHAPE)
+
+
 def test_remove_shape_shape_profile_skips_netem():
     runner = ScriptedRunner()
     TcController(IFACE, runner).remove_shape(
@@ -419,7 +459,7 @@ def test_cleanup_owned_deletes_root_only_when_owned():
     assert ("tc", "qdisc", "del", "dev", IFACE, "root") in _argvs(owned)
 
     legacy = ScriptedRunner({PROBE: _qdisc_json(
-        {"kind": "htb", "handle": "1:", "root": True, "options": {"default": 30}})})
+        {"kind": "htb", "handle": "1:", "root": True, "options": {"default": "0x30"}})})
     TcController(IFACE, legacy).cleanup_owned()
     assert not any(a[1:3] == ("qdisc", "del") for a in _argvs(legacy))
 
@@ -431,7 +471,7 @@ def test_cleanup_owned_deletes_root_only_when_owned():
 
 def test_remove_legacy_root_deletes_only_when_legacy():
     legacy = ScriptedRunner({PROBE: _qdisc_json(
-        {"kind": "htb", "handle": "1:", "root": True, "options": {"default": 30}})})
+        {"kind": "htb", "handle": "1:", "root": True, "options": {"default": "0x30"}})})
     assert TcController(IFACE, legacy).remove_legacy_root() is True
     assert ("tc", "qdisc", "del", "dev", IFACE, "root") in _argvs(legacy)
 

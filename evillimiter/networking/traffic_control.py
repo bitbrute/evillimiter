@@ -16,6 +16,9 @@ from evillimiter.networking.policy_model import Direction, HostAddress, LimitPro
 from evillimiter.networking.rule_generator import DEFAULT_CLASS_ID, RuleGenerator as RG
 
 ROOT_HANDLE = "10:"
+# Legacy tool ran `htb default 30`; the kernel reads that as hex, stores minor
+# 0x30, and prints it as "0x30". Compare against the stored value, not decimal 30.
+LEGACY_STORED_DEFAULT = 0x30
 _ID_MIN, _ID_MAX = 1, 999
 _BURST_FLOOR = 1600
 _TEXT_QDISC_RE = re.compile(r"^qdisc (\S+) (\S+) root\b(.*)$")
@@ -35,6 +38,25 @@ def _tc_rate(bps: int) -> str:
         if bps and bps % factor == 0:
             return f"{bps // factor}{unit}"
     return f"{bps}bit"
+
+
+def _parse_default(value) -> Optional[int]:
+    """htb default minor: tc stores and prints it as hex (``0x30``).
+
+    Accepts the JSON string form (``"0x30"``), a JSON int, or hex text from the
+    plain-text form. Returns None when the value is absent or unparseable.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return int(text, 16)  # accepts the 0x prefix
+        except ValueError:
+            return None
+    return None
 
 
 def _family_of(addr: HostAddress) -> int:
@@ -123,11 +145,12 @@ class TcController:
             return RootState.ABSENT
         if kind == "htb" and handle == self.root_handle:
             return RootState.OWNED
-        if kind == "htb" and handle == "1:" and default == DEFAULT_CLASS_ID:
+        if kind == "htb" and handle == "1:" and default == LEGACY_STORED_DEFAULT:
             return RootState.LEGACY
         return RootState.FOREIGN
 
     def _parse_json_root(self, result: CommandResult) -> Optional[RootState]:
+        """Classify from JSON; None when JSON is unusable or has no root entry."""
         try:
             entries = json.loads(result.stdout or "[]")
         except ValueError:
@@ -136,12 +159,12 @@ class TcController:
             return None
         roots = [e for e in entries if isinstance(e, dict) and e.get("root")]
         if not roots:
-            return RootState.ABSENT
+            return None
         root = roots[0]
         options = root.get("options") or {}
         default = options.get("default") if isinstance(options, dict) else None
         return self._classify(str(root.get("kind", "")), str(root.get("handle", "")),
-                              default if isinstance(default, int) else None)
+                              _parse_default(default))
 
     def _parse_text_root(self, stdout: str) -> RootState:
         for line in stdout.splitlines():
@@ -150,10 +173,7 @@ class TcController:
                 continue
             kind, handle, rest = match.group(1), match.group(2), match.group(3)
             default_match = _TEXT_DEFAULT_RE.search(rest)
-            default = None
-            if default_match:
-                raw = default_match.group(1)
-                default = int(raw, 16) if raw.startswith("0x") else int(raw)
+            default = _parse_default(default_match.group(1)) if default_match else None
             return self._classify(kind, handle, default)
         return RootState.ABSENT
 
@@ -277,7 +297,12 @@ class TcController:
                 "-D", "mangle", chain, addr.address, limit_id, flag, family=addr.family
             ))
         for argv in argvs:
-            self._check(argv, f"remove limit {limit_id}")
+            result = self.runner.run(argv, root=True)
+            if not result.ok:
+                raise PolicyApplyError(
+                    f"remove limit {limit_id} failed, state unknown: "
+                    f"{result.stderr.strip() or result.returncode}"
+                )
         self.release_id(limit_id)
 
     # -- internals ------------------------------------------------------
