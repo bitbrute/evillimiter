@@ -92,6 +92,15 @@ def test_ensure_rules_creates_sets_then_checks_then_appends():
     )
 
 
+def test_ensure_rules_accepts_real_iptables_absent_wording():
+    # Real iptables -C on a missing rule prints this, not "does not exist".
+    real_absent = CommandResult(1, "", "iptables: Bad rule (does a matching rule exist in that chain?).")
+    runner = FakeCommandRunner()
+    runner.fail_on(lambda c: c.argv[1] == "-C", real_absent)
+    IpSetFirewallBackend(runner).ensure_rules()  # must append, not raise
+    assert any("-A" in a for a in _argvs(runner))
+
+
 def test_ensure_rules_second_call_is_idempotent():
     runner = FakeCommandRunner()  # every -C returns rc 0 => rule present
     IpSetFirewallBackend(runner).ensure_rules()

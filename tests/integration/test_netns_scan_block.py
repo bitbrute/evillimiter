@@ -32,8 +32,10 @@ from .netns_harness import (
     ATTACKER_IP,
     ATTACKER_MAC,
     GATEWAY_IP,
+    GATEWAY_MAC,
     GATEWAY_V6,
     VICTIM_IP,
+    VICTIM_MAC,
     VICTIM_V6,
     NetnsHarness,
     skip_reason,
@@ -41,8 +43,6 @@ from .netns_harness import (
 
 pytestmark = pytest.mark.integration
 
-GATEWAY_MAC = "02:aa:bb:cc:dd:01"
-VICTIM_MAC = "02:aa:bb:cc:dd:ee"
 BLOCK = PolicySpec(PolicyKind.BLOCK)
 UDP_PORT = 9100
 
@@ -77,7 +77,7 @@ def _spoofer(net: NetnsHarness, *, with_v6: bool = True) -> ARPSpoofer:
         "evlbr", GATEWAY_IP, net.mac("gateway"), local_mac=ATTACKER_MAC,
         gateway_ipv6=GATEWAY_V6 if with_v6 else None,
         local_ipv6=net.link_local("attacker") if with_v6 else None,
-        enable_ipv6_forwarding=fwd.write_ipv6,
+        enable_ipv6_forwarding=lambda: fwd.write_ipv6(1),
         restore_ipv6_forwarding=lambda: fwd.write_ipv6(orig_v6),
         socket_factory=net.raw_socket,
     )
@@ -212,11 +212,11 @@ def test_ipv6_ndp_directional_block(net: NetnsHarness) -> None:
 
     # No link-local pair -> NDP unavailable; spoofer must report it off.
     inert = _spoofer(net, with_v6=False)
-    assert inert.ipv6_mitm_available() is False
+    assert inert.ipv6_mitm_available is False
     assert inert.status().ipv6_mitm_available is False
 
     spoofer = _spoofer(net)
-    assert spoofer.ipv6_mitm_available()
+    assert spoofer.ipv6_mitm_available
     spoofer.start()
     fw = make_firewall_backend(net.runner("attacker"))
     fw.ensure_rules()
@@ -272,7 +272,8 @@ def test_limit_shape_both_directions(net: NetnsHarness) -> None:
     from evillimiter.networking.traffic_control import RootState, TcController
 
     tc = TcController("evlbr", att)
-    assert tc.burst_bytes(BitRate(500_000)) == 500_000 // 800  # 6250, above floor
+    assert tc.burst_bytes(BitRate(16_000_000)) == 20_000  # 10 ms bucket, above floor
+    assert tc.burst_bytes(BitRate(500_000)) == 1_600  # 625 B -> floored
     assert tc.burst_bytes(BitRate(1_000)) == 1_600  # below floor -> floored
 
     tc.ensure_root()
@@ -281,8 +282,9 @@ def test_limit_shape_both_directions(net: NetnsHarness) -> None:
     tc.add_shape(2, [HostAddress(6, VICTIM_V6)], Direction.INCOMING, rate, LimitProfile.STEALTH)
     try:
         cls = att.run(["tc", "-j", "class", "show", "dev", "evlbr"], check=True).stdout
-        assert '"handle": "10:30"' in cls, "default class 10:30 missing"
-        assert '"handle": "10:1"' in cls and '"handle": "10:2"' in cls
+        import json
+        handles = {c.get("handle") for c in json.loads(cls)}
+        assert {"10:30", "10:1", "10:2"} <= handles, f"classes missing: {handles}"
         assert "burst" in cls, "burst not applied to a class"
         qdiscs = att.run(["tc", "qdisc", "show", "dev", "evlbr"], check=True).stdout
         assert "netem" in qdiscs, "STEALTH profile must add a netem qdisc"

@@ -53,7 +53,6 @@ def test_spoof_restore_and_cleanup(net: NetnsHarness) -> None:
     orig_v4, orig_v6 = fwd.read_ipv4(), fwd.read_ipv6()
     spoofer = _spoofer(net)
     spoofer.start()
-    fw = make_firewall_backend(net.runner("attacker"))
     reg = HostRegistry(clock=time.time)
     victim = _seed_victim(reg)
     try:
@@ -65,21 +64,36 @@ def test_spoof_restore_and_cleanup(net: NetnsHarness) -> None:
         assert net.neigh_lladdr("gateway", VICTIM_V6) == net.mac("attacker")
 
         spoofer.stop()
-        time.sleep(0.5)
-
+        # Restore frames are sent as part of stop(); poll until the kernels
+        # reflect them. Bounded so a never-applied restore still fails.
+        restored = (
+            ("victim", GATEWAY_IP, net.mac("gateway")),
+            ("gateway", VICTIM_IP, net.mac("victim")),
+            ("gateway", VICTIM_V6, net.mac("victim")),
+        )
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not all(
+            net.neigh_lladdr(role, dst) == want for role, dst, want in restored
+        ):
+            time.sleep(0.5)
         # Neighbour tables restored to the real MACs (restore ARPs / RA sent).
-        assert net.neigh_lladdr("victim", GATEWAY_IP) == net.mac("gateway")
-        assert net.neigh_lladdr("gateway", VICTIM_IP) == net.mac("victim")
-        assert net.neigh_lladdr("gateway", VICTIM_V6) == net.mac("victim")
+        assert net.neigh_lladdr("victim", GATEWAY_IP) == net.mac("gateway"), (
+            f"victim table not restored: {net.neigh_lladdr('victim', GATEWAY_IP)!r}")
+        assert net.neigh_lladdr("gateway", VICTIM_IP) == net.mac("victim"), (
+            f"gateway v4 table not restored: {net.neigh_lladdr('gateway', VICTIM_IP)!r}")
+        assert net.neigh_lladdr("gateway", VICTIM_V6) == net.mac("victim"), (
+            f"gateway v6 table not restored: {net.neigh_lladdr('gateway', VICTIM_V6)!r}")
 
         # Forwarding restored, spoofer idle, no owned rules/sets/qdisc left.
         assert fwd.read_ipv4() == orig_v4, "v4 forwarding not restored"
         assert fwd.read_ipv6() == orig_v6, "v6 iface forwarding not restored"
         status = spoofer.status()
         assert status.running is False and status.hosts == 0
-        assert fw.list_owned_rules() == (), f"owned v2 rules left: {fw.list_owned_rules()}"
         for name in _all_v2_set_names():
             assert net.ipset_members("attacker", name) == set()
+        for tool in ("iptables-save", "ip6tables-save"):
+            saved = net.runner("attacker").run([tool], check=True).stdout
+            assert "evillimiter-v2" not in saved, f"{tool} still has owned rules"
         qdiscs = net.runner("attacker").run(
             ["tc", "qdisc", "show", "dev", "evlbr"], check=True
         ).stdout

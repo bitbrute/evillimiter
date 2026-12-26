@@ -68,6 +68,14 @@ def make_host(ipv4=VICTIM_IP, ipv6=(), mac=VICTIM_MAC):
     return Host(mac, addresses)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_restore_sleep(monkeypatch):
+    """Restore repeats sleep 0.6 s each in production; record instead so the
+    whole suite stays fast. The spacing contract is asserted explicitly in
+    ``test_restore_repeats_are_spaced_past_kernel_locktime``."""
+    monkeypatch.setattr(spoof_mod.time, "sleep", lambda _s: None)
+
+
 def make_spoofer(sender=None, clock=None, ipv6=True, **kwargs):
     sender = sender or FakeSender()
     kwargs.setdefault("packet_sender", sender)
@@ -507,5 +515,24 @@ def test_backoff_doubles_and_caps_at_30_seconds():
         gaps += [spoofer._call(step) for _ in range(6)]
         assert gaps == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
         assert spoofer.status().host_failures[VICTIM_MAC] == 7
+    finally:
+        spoofer.stop()
+
+
+def test_restore_repeats_are_spaced_past_kernel_locktime(monkeypatch):
+    # Kernel ignores an ARP reply inside the neigh locktime (~0.5 s) of the last
+    # change, so back-to-back repeats collapse into one attempt. Repeats must be
+    # spaced past that window; no sleep after the final repeat.
+    slept = []
+    monkeypatch.setattr(spoof_mod.time, "sleep", lambda s: slept.append(s))
+    spoofer, sender = make_spoofer(ipv6=False)
+    spoofer.start()
+    try:
+        host = make_host(ipv4="192.168.1.10")
+        spoofer.add(host)
+        slept.clear()
+        spoofer._send_restore([b"frame"])
+        assert len(slept) == spoof_mod.RESTORE_REPEATS - 1
+        assert all(s >= 0.6 for s in slept), slept
     finally:
         spoofer.stop()

@@ -20,7 +20,7 @@ COMMENT = "evillimiter-v2"
 CHAIN = "FORWARD"
 _SET_NAME_RE = re.compile(r"^evillimiter_v2_block(6?)_(in|out)$")
 # -C/-D on a missing rule and ipset destroy on a missing set: exact wording.
-_RULE_ABSENT_MARK = "does not exist"
+_RULE_ABSENT_MARKS = ("does not exist", "does a matching rule exist")
 _SET_ABSENT_MARK = "The set with the given name does not exist"
 _REJECT_TCP = ("-p", "tcp", "-m", "comment", "--comment", COMMENT, "-j", "REJECT", "--reject-with", "tcp-reset")
 _REJECT_ANY = ("-m", "comment", "--comment", COMMENT, "-j", "REJECT")
@@ -122,7 +122,7 @@ class FirewallBackend(abc.ABC):
 
 
 def _rule_absent(result: CommandResult) -> bool:
-    return not result.ok and _RULE_ABSENT_MARK in (result.stderr or "")
+    return not result.ok and any(m in (result.stderr or "") for m in _RULE_ABSENT_MARKS)
 
 
 def _family_binary(family: int) -> str:

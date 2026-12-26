@@ -31,6 +31,8 @@ ROLES = ("attacker", "gateway", "victim")
 
 BRIDGE = "evlbr"          # attacker-side L2 segment; attacker's own interface
 ATTACKER_MAC = "02:ee:00:00:00:02"
+GATEWAY_MAC = "02:aa:bb:cc:dd:01"
+VICTIM_MAC = "02:aa:bb:cc:dd:ee"
 GATEWAY_IP = "10.77.0.1"
 ATTACKER_IP = "10.77.0.2"
 VICTIM_IP = "10.77.0.10"
@@ -40,6 +42,7 @@ VICTIM_V6 = "fd77::10"
 PREFIX4 = 24
 PREFIX6 = 64
 
+_V6_OF = {"gateway": GATEWAY_V6, "victim": VICTIM_V6}
 _IFACE = {"gateway": "egw", "victim": "evic"}   # ends living in their own ns
 _PEER = {"gateway": "agw", "victim": "avic"}    # ends enslaved to the bridge
 
@@ -113,6 +116,12 @@ _RECV_CODE = (
     "except OSError:\n"
     "    pass\n"
 )
+_SEND6_CODE = (
+    "import socket,sys\n"
+    "s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM)\n"
+    "for _ in range(3):\n"
+    "    s.sendto(b'evl',(sys.argv[1],int(sys.argv[2]),0,0))\n"
+)
 _SEND_CODE = (
     "import socket,sys\n"
     "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
@@ -177,13 +186,26 @@ class NetnsHarness:
                 "nodad"], check=True)
 
         vic = self.runner("victim")
+        gw.run(["ip", "link", "set", _IFACE["gateway"], "address", GATEWAY_MAC], check=True)
+        vic.run(["ip", "link", "set", _IFACE["victim"], "address", VICTIM_MAC], check=True)
         vic.run(["ip", "link", "set", _IFACE["victim"], "up"], check=True)
         vic.run(["ip", "addr", "add", f"{VICTIM_IP}/{PREFIX4}", "dev", _IFACE["victim"]], check=True)
         vic.run(["ip", "-6", "addr", "add", f"{VICTIM_V6}/{PREFIX6}", "dev", _IFACE["victim"],
                  "nodad"], check=True)
         vic.run(["ip", "route", "add", "default", "via", GATEWAY_IP], check=True)
+        self._warm_neighbors()
         vic.run(["ip", "-6", "route", "add", "default", "via", GATEWAY_V6,
                  "dev", _IFACE["victim"]], check=True)
+
+    def _warm_neighbors(self) -> None:
+        """Seed victim<->gateway ARP entries. Linux only updates existing entries,
+        so a spoofed reply is ignored until real traffic has created them."""
+        for src, dst in (("victim", "gateway"), ("gateway", "victim")):
+            self.runner(src).run([sys.executable, "-c", _SEND_CODE, self.ip4(dst), "9"],
+                                 root=False, timeout=10)
+            self.runner(src).run([sys.executable, "-c", _SEND6_CODE,
+                                  _V6_OF[dst], "9"], root=False, timeout=10)
+        time.sleep(1.0)
 
     def _teardown(self) -> None:
         """Delete every namespace created by this harness, even after failures."""

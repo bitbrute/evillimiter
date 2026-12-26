@@ -299,7 +299,8 @@ class NetworkJanitor:
                 )
         else:
             # Rule not present or -C itself failed (tool missing): no action.
-            if check.returncode != 0 and "does not exist" not in check.stderr:
+            if check.returncode != 0 and not any(
+                    m in check.stderr for m in ("does not exist", "does a matching rule exist")):
                 # Non-zero rc but not the expected "does not exist" message
                 # means something went wrong (e.g. tool missing).
                 report.warnings.append(

@@ -24,6 +24,7 @@
 - Runtime state marker (`/run/evillimiter/state.json`, 0700/0600) records original IPv4/IPv6 forwarding and the owned tc root before any kernel mutation.
 - Startup recovery refuses to start against another live session; on a dead session it restores forwarding, removes owned rules/sets/qdisc, and clears the marker.
 - `--flush` delegates to `NetworkJanitor`: removes only tool-owned state (incl. legacy `1: htb default 30` root); never touches foreign rules or qdiscs.
+- Spoof restore frames are repeated 3 times, 0.6 s apart: the kernel ignores an ARP reply that lands within its neighbour locktime (~0.5 s) of the previous change.
 
 ### Tests
 

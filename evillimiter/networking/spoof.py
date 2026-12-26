@@ -32,6 +32,7 @@ from .raw_socket_utils import (
 ALL_NODES = "ff02::1"
 RA_LIFETIME = 1800
 RESTORE_REPEATS = 3
+RESTORE_SPACING = 0.6
 MAX_SOCKET_ERRORS = 5
 INTERVAL_MIN = 0.5
 INTERVAL_MAX = 5.0
@@ -413,7 +414,11 @@ class ARPSpoofer:
                 IO.error(f"[ARPSpoofer] interface failure callback error: {exc}")
 
     def _send_restore(self, frames: List[bytes]) -> None:
-        for _ in range(RESTORE_REPEATS):
+        # The kernel drops an ARP reply that lands inside its neigh locktime
+        # (~0.5 s) of the previous change, so repeats are spaced past it.
+        for i in range(RESTORE_REPEATS):
+            if i:
+                time.sleep(RESTORE_SPACING)
             for frame in frames:
                 self._try_send(frame)
 
