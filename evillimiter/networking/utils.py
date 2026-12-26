@@ -113,45 +113,12 @@ def exists_interface(interface):
     return interface in netifaces.interfaces()
 
 
-def flush_network_settings(interface, runner=None, state_store=None):
-    """Surgical cleanup of tool-owned network state via NetworkJanitor.
-
-    Delegates to :class:`~evillimiter.networking.janitor.NetworkJanitor.flush`.
-    Returns a :class:`~evillimiter.networking.janitor.FlushReport`.
-    """
-    from evillimiter.networking.command_runner import CommandRunner
-    from evillimiter.networking.janitor import NetworkJanitor
-
-    runner = runner or CommandRunner()
-    janitor = NetworkJanitor(interface, runner, state_store=state_store)
-    return janitor.flush()
-
-
 def validate_ip_address(ip):
     return re.match(r"^(\d{1,3}\.){3}(\d{1,3})$", ip) is not None
 
 
 def validate_mac_address(mac):
     return re.match(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$", mac) is not None
-
-
-def create_qdisc_root(interface, runner=None):
-    """Create the tool-owned tc root qdisc via TcController.
-
-    Delegates to :class:`~evillimiter.networking.traffic_control.TcController`
-    which owns root handle ``10:`` and the reserved default class ``10:30``.
-    Returns True on success, False otherwise.
-    """
-    from evillimiter.networking.command_runner import CommandRunner
-    from evillimiter.networking.traffic_control import TcController
-
-    runner = runner or CommandRunner()
-    tc = TcController(interface, runner)
-    try:
-        tc.ensure_root()
-        return True
-    except Exception:
-        return False
 
 
 def delete_qdisc_root(interface, runner=None):

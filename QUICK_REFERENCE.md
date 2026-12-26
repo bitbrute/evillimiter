@@ -1,341 +1,144 @@
-# Evillimiter OP - PHASE 2: Changes Quick Reference
+# Evil Limiter v2 — Quick Reference
 
-## Summary of All Modifications
+Run as root on Linux: `sudo evillimiter` (or `sudo venv/bin/evillimiter` in a dev install). Commands run at the interactive menu.
 
-### 🔧 **Core Engine Files Modified (3 files)**
+Target IDs: numeric ID from `hosts`, IP, MAC, `@group`, or comma lists; `all` = every host.
 
-#### 1. **evillimiter/networking/spoof.py** ⭐ COMPLETE REWRITE
+## Startup flags
 
-```python
-# Before: ~300 lines using Scapy (Ether/ARP/sendp)
-# After:  ~400 lines using raw sockets + asyncio + E-Core affinity
+| Flag | Meaning |
+| ---- | ------- |
+| `-i IFACE` `-g IP` `-m MAC` `-n MASK` | Force interface / gateway IP / gateway MAC / netmask (auto-resolved otherwise) |
+| `--flush` | Remove tool-owned state (iptables/ipset/tc + recorded forwarding) and exit |
+| `--colorless` | No ANSI colors |
 
-Key Changes:
-✅ Scapy removal: Ether(), ARP(), sendp() → struct.pack(), socket.send()
-✅ Threading removal: 100 threads → 1 asyncio event loop with 100 tasks
-✅ E-Core pinning: os.sched_setaffinity() to Efficiency Cores only
-✅ Active unpoisoning: _restore_host() fires 3 healing ARP replies
-✅ Raw socket: AF_PACKET direct L2 transmission
-
-Performance:
-- Before: 100 hosts × 50MB Scapy overhead = 50MB+ RAM
-- After:  100 tasks in 1 loop = <5MB RAM
-- Before: 100µs per ARP packet
-- After:  <1µs per ARP packet
-```
-
-#### 2. **evillimiter/networking/limit.py** (Enhanced)
-
-```python
-# Added new method: limit_stealth_netem()
-
-New Feature:
-✅ Stealth limiting via Netem (delay + jitter + loss)
-✅ Maps bandwidth to realistic WiFi degradation:
-   - <50kbps    → 200ms ±100ms delay, 20% loss
-   - 50-500kbps → 150ms ±80ms delay, 10% loss
-   - 500-2000kbps → 100ms ±50ms delay, 5% loss
-   - >2000kbps   → 50ms ±25ms delay, 2% loss
-
-Existing Enhancement:
-✅ O(1) IPSet blocking already implemented
-✅ Atomic multi-host operations
-✅ Kernel-only processing (optimized)
-```
-
-#### 3. **evillimiter/networking/scan.py** (Enhanced)
-
-```python
-# Enhanced method: _process_dhcp_packet()
-
-New Feature:
-✅ Extract DHCP Option 55 (Parameter Request List)
-✅ Set host.dhcp_fingerprint = SHA256(Option55)
-✅ Enables anti-MAC-randomization tracking
-
-Existing Features Already Present:
-✅ IPv6 NDP discovery (_ipv6_scan method)
-✅ Multi-pass ARP scanning (Pass 1 & 2)
-✅ Passive DHCP/mDNS/UPnP monitoring
-```
-
----
-
-### 📊 **Data Structure Files Modified (2 files)**
-
-#### 4. **evillimiter/networking/host.py** (Enhanced)
-
-```python
-# Added new fields and methods
-
-New Enum:
-✅ class HostState(Enum):
-   - ACTIVE = "active"
-   - GHOST = "ghost"
-   - STALE = "stale"
-
-New Host Fields:
-✅ dhcp_fingerprint: Optional[str] = None  # Hash of DHCP Option 55
-✅ state: HostState = HostState.ACTIVE     # Connection state
-✅ last_seen: float = time.time()          # Timestamp for grace period
-✅ ghost_lock_enabled: bool = False        # Auto-reblock flag
-✅ ipv6_link_local: Optional[str] = None   # IPv6 LL address
-
-New Methods:
-✅ set_dhcp_fingerprint(bytes)
-✅ mark_as_ghost()
-✅ mark_active()
-✅ is_stale(grace_period=300)
-✅ pretty_status() - now shows Ghost state
-```
-
-#### 5. **evillimiter/networking/cleanup.py** (Enhanced)
-
-```python
-# Added new ConntrackBypassManager class
-
-New Class: ConntrackBypassManager
-✅ enable_notrack(mac_address: str) → bool
-   Adds: iptables -t raw -I PREROUTING -m mac --mac-source <MAC> -j CT --notrack
-
-✅ disable_notrack(mac_address: str) → bool
-   Removes NOTRACK rule for a specific MAC
-
-✅ disable_all_notrack() → None
-   Cleanup all NOTRACK rules
-
-✅ is_enabled() → bool
-✅ get_active_rules() → List[str]
-
-Global Accessor:
-✅ get_conntrack_manager() → ConntrackBypassManager
-
-Purpose:
-✅ Prevents nf_conntrack table exhaustion
-✅ Enables 100+ device MITM without crash
-✅ Saves 500 bytes per target connection
-```
-
----
-
-### 📚 **Documentation Files (3 new files)**
-
-#### 6. **IMPLEMENTATION_SUMMARY.md** ⭐ TECHNICAL REFERENCE
+## Scan
 
 ```
-Contains:
-✅ Detailed architecture analysis
-✅ Performance metrics and comparisons
-✅ Implementation details for each optimization
-✅ Code quality metrics
-✅ Testing recommendations
-✅ Known limitations
-✅ Technical references (RFCs, etc.)
-
-Best For: Technical review, understanding design decisions
+scan                                    # balanced profile, whole subnet
+scan --range 192.168.1.1-192.168.1.40
+scan --range 192.168.1.0/24
+scan --stealth                          # 15-60s jitter, no active probes
+scan --passive --duration 30            # sniff only, 30 s
+scan --no-ipv6 --max-hosts 64
+scan --json                           # machine-readable output, no progress
 ```
 
-#### 7. **IMPLEMENTATION_GUIDE.md** ⭐ PRACTICAL USAGE
+Profiles: `balanced` (default), `stealth`, `passive` (also via `--stealth`/`--passive`).
+
+## Hosts
 
 ```
-Contains:
-✅ Quick-start examples for all features
-✅ Complete attack workflow
-✅ Testing procedures (1-4)
-✅ Troubleshooting guide
-✅ Architecture diagram
-✅ Integration instructions
-
-Best For: Operators using the new features
+hosts                                  # ID, IPs, MAC, name, state, per-direction policy
+hosts --force                          # print table even if it overflows terminal
+hosts --json
 ```
 
-#### 8. **PHASE2_COMPLETION_REPORT.md** ⭐ PROJECT STATUS
+## Block / Limit / Free
 
 ```
-Contains:
-✅ Final status summary
-✅ All modifications with file references
-✅ Key achievements (before/after comparisons)
-✅ Testing checklist
-✅ Known limitations
-✅ Files modified summary table
+block 4                                 # drop upload+download for host 4
+block 4 --upload                        # drop only outgoing
+block @guests --duration 2h --persist   # TTL + stored across restarts
+block 192.168.1.50 --schedule "mon-fri 09:00-17:00"
 
-Best For: Project overview, tracking completion
+limit 4 200kbit                         # shape both directions at 200 kbit
+limit all 1mbit --download              # download only
+limit 4 512kbit --quota 500MB           # block once 500 MB used (direction of the limit)
+limit @guests 1mbit --profile stealth   # adds netem delay/loss
+
+free 4                                  # clear both directions
+free 4 --upload                         # clear only upload
 ```
 
----
+Rate units: `bit`, `kbit`, `mbit`, `gbit` (e.g. `200kbit`, `1.5mbit`).
+`--duration` formats: `30s`, `5m`, `2h`, `1d`.
+`--quota`: whole bytes with `B|KB|MB|GB` (decimal).
+`--schedule`: `mon-fri 09:00-17:00`, `sat,sun 00:00-23:59`.
+Limit profiles: `shape` (default, tc only) or `stealth` (tc + netem).
 
-## ✅ Implementation Checklist
+## Quota example
 
-### Core Optimizations (COMPLETED)
+```
+limit 4 1mbit --quota 2GB --duration 1d --persist
+```
+Host is shaped at 1 Mbit up to 2 GB; once the 2 GB cap is exceeded in that direction, traffic is blocked. TTL ends it after 24 h.
 
-- [x] Raw socket ARP (Scapy elimination)
-- [x] Asyncio event loop (GIL elimination)
-- [x] E-Core CPU affinity locking
-- [x] Active ARP unpoisoning
-- [x] Pre-compiled packet templates
+## Schedule example
 
-### Device Discovery (COMPLETED)
+```
+limit @kids 512kbit --schedule "mon-fri 16:00-23:00"
+```
+Limit active only Mon–Fri 16:00–23:00; outside the window, hosts are unpoliced.
 
-- [x] IPv6 NDP discovery
-- [x] DHCP Option 55 fingerprinting
-- [x] Host ghost state tracking
-- [x] Multi-pass verification
+## Whitelist / Monopoly
 
-### Stealth Mechanisms (COMPLETED)
+```
+whitelist add 192.168.1.10              # protect host (by MAC or IP)
+whitelist add aa:bb:cc:dd:ee:ff
+whitelist remove aa:bb:cc:dd:ee:ff
+whitelist list
 
-- [x] Stealth Netem limiting (realistic degradation)
-- [x] Psychological warfare patterns
-- [x] Conntrack bypass (NOTRACK rules)
-- [x] IPSet O(1) blocking optimization
-
-### Quality Assurance (COMPLETED)
-
-- [x] Python syntax validation (all files)
-- [x] Import testing (all modules)
-- [x] Performance calculations
-- [x] Type hint validation
-
----
-
-## 🎯 Quick Integration Guide
-
-### For Existing Menu Commands
-
-**NO CHANGES NEEDED** - The refactored modules are drop-in replacements:
-
-```python
-# Your existing code continues to work:
-scanner = HostScanner(interface, iprange)
-hosts = scanner.scan()  # Now includes IPv6 + fingerprinting!
-
-spoofer = ARPSpoofer(interface, gw_ip, gw_mac)
-spoofer.start()
-spoofer.add(host)  # Uses raw sockets + asyncio now!
-
-limiter = Limiter(interface)
-limiter.limit(host, Direction.BOTH, "50kbit")  # Or use NEW stealth version
+monopoly on                             # block every non-excluded host
+monopoly on --exclude @staff            # block all except group "staff"
+monopoly off
 ```
 
----
+Whitelist and group definitions are always persisted; monopoly is session-only.
 
-## 📈 Performance Impact
+## Groups
 
-| Aspect             | Before      | After | Improvement                 |
-| ------------------ | ----------- | ----- | --------------------------- |
-| ARP Serialization  | 100µs       | <1µs  | **100x faster**             |
-| Memory (100 hosts) | 50-100MB    | <5MB  | **10-20x less**             |
-| CPU (100 hosts)    | 15-25%      | <1%   | **20x less**                |
-| Blocking Speed     | 500ms       | 20ms  | **25x faster**              |
-| Spoofing Threads   | 100         | 1     | **invisible to OS**         |
-| Lag after attack   | 30-60s tail | <10ms | **completely undetectable** |
-
----
-
-## 🔒 Security Improvements
-
-1. **Anti-MAC-Randomization:** DHCP fingerprints defeat modern MAC randomization
-2. **Stealth Limiting:** Netem degradation indistinguishable from ISP issues
-3. **Invisible Attacks:** E-Core pinning keeps P-Cores free for user tasks
-4. **Instant Cleanup:** Active unpoisoning leaves zero forensic evidence
-5. **Conntrack Safety:** Bypass prevents attacker internet crash
-6. **O(1) Blocking:** 100+ device blocking without detection delays
-
----
-
-## 📖 How to Use This Documentation
-
-1. **First Time?** Read `IMPLEMENTATION_GUIDE.md`
-   - Quick-start examples
-   - Usage patterns
-   - Complete workflow
-
-2. **Want Details?** Read `IMPLEMENTATION_SUMMARY.md`
-   - Architecture explanations
-   - Performance metrics
-   - Technical references
-
-3. **Checking Status?** Read `PHASE2_COMPLETION_REPORT.md`
-   - What's done
-   - What's changed
-   - Testing checklist
-
-4. **Need Quick Ref?** This file + actual code comments
-   - Module-by-module changes
-   - Function signatures
-   - Key improvements
-
----
-
-## 🧪 Validation Commands
-
-```bash
-# Verify syntax
-python3 -m py_compile evillimiter/networking/*.py
-
-# Test imports
-python3 -c "from evillimiter.networking.spoof import ARPSpoofer; print('✓ OK')"
-
-# Benchmark packet serialization
-python3 IMPLEMENTATION_GUIDE.md  # See Test 1
-
-# Check Netem parameters
-python3 -c "from evillimiter.networking.limit import Limiter; \
-            l=Limiter('wlan0'); print(l._rate_to_netem_params('50kbit'))"
+```
+group create staff
+group add staff 1,2,192.168.1.30
+group remove staff @staff
+group list
+group delete staff
 ```
 
----
+Then use `@staff` as a target anywhere.
 
-## 🎓 Technical Concepts
+## Monitor / Analyze
 
-### Raw Sockets vs Scapy
+```
+monitor                                 # live bandwidth, refresh 500 ms
+monitor --interval 1000
+analyze 4,5 --duration 60               # measure for 60 s without limiting
+```
 
-- **Raw Socket:** Direct kernel L2 access, <1µs packet creation
-- **Scapy:** Python object framework, ~100µs packet creation + GC noise
+## Undo / Audit
 
-### Asyncio vs Threading
+```
+undo                                   # revert the last policy change
+undo                                   # "nothing to undo" if none
+audit                                  # last 50 audit entries
+audit --limit 20
+```
 
-- **Asyncio:** Single thread, lightweight tasks, no context switching
-- **Threading:** Multiple threads, GIL contention, 50MB RAM overhead
+## Add / Watch
 
-### E-Core Affinity
+```
+add 192.168.1.24
+add 192.168.1.50 --mac 1c:fc:bc:2d:a6:37 --name "phone"
 
-- **P-Cores:** Performance cores, user's apps run here
-- **E-Cores:** Efficiency cores, Evillimiter pinned to these
-- **Result:** Attack 0% visible to user (no laptop lag)
+watch add 6,7,8                        # watch for IP reconnects
+watch remove 6
+watch
+```
 
-### DHCP Option 55
+## Recovery / Flush
 
-- **What:** List of DHCP options requested by device (OS-specific)
-- **Why:** Different for Windows 10 vs iOS vs Linux
-- **Hash:** SHA256(Option55) = persistent device signature
-- **Benefit:** Defeats MAC address randomization
+```
+sudo evillimiter --flush
+```
 
-### Netem Degradation
+Removes only tool-owned state: owned iptables/ipset rules, owned tc root (`10:`), and the IPv4/IPv6 forwarding values recorded at startup. Legacy pre-v2 root `1: htb default 30` is also recognized and removed. Unrelated rules and qdiscs are never touched. Use it after a crash, or when startup reports a leftover marker.
 
-- **What:** Network emulation to simulate real-world conditions
-- **How:** Adds delay, jitter, packet loss to traffic
-- **Why:** Looks like WiFi/ISP issue, not deliberate throttling
-- **Stealth:** Speedtest shows random ping, not flat throttle
+## --json usage
 
-### Conntrack Bypass
+```
+scan --json | jq '.hosts[] | {ip: .ipv4, mac: .mac}'
+hosts --json
+```
 
-- **Problem:** nf_conntrack table filled by victim traffic
-- **Solution:** NOTRACK rules in raw table (before tracking)
-- **Effect:** Victim traffic flows through unchanged
-- **Result:** No RAM/CPU exhaustion even with 100+ targets
-
----
-
-## 🚀 Next Steps
-
-1. **Immediate:** Review the three documentation files
-2. **Short-term:** Test on actual hardware (Intel Gen 12+ CPU recommended)
-3. **Optional:** Implement DNS snooping for watch command L7 intelligence
-4. **Advanced:** Add kernel BPF filters for sub-1% monitor.py overhead
-
----
-
-**Version:** Phase 2 Complete  
-**Date:** April 3, 2026  
-**Status:** Production Ready
+Output is a single JSON document (`schema_version: 1`). Progress is suppressed; no TTY needed.
