@@ -1,10 +1,58 @@
 """Wiring tests for NetworkRuntime and PreflightReport."""
 from __future__ import annotations
 
+import os
 import socket
+from pathlib import Path
+
 import pytest
 
 from evillimiter.networking.runtime import NetworkRuntime, PreflightReport
+from evillimiter.networking.state_marker import RuntimeStateStore
+from evillimiter.networking.traffic_control import RootState
+
+
+class _FakeFwd:
+    """Duck-typed ForwardingIO: records writes, holds current values."""
+
+    def __init__(self, ipv4=0, ipv6=0):
+        self.ipv4 = ipv4
+        self.ipv6 = ipv6
+        self.writes = []
+
+    def read_ipv4(self):
+        return self.ipv4
+
+    def write_ipv4(self, value):
+        self.ipv4 = value
+        self.writes.append(("ipv4", value))
+
+    def read_ipv6(self):
+        return self.ipv6
+
+    def write_ipv6(self, value):
+        self.ipv6 = value
+        self.writes.append(("ipv6", value))
+
+
+def _runtime(tmp_path, *, ipv6=True, fwd=None, state_store=None, gateway_ipv6="fe80::1", local_ipv6="fe80::2"):
+    rt = NetworkRuntime(
+        "eth0", "10.0.0.1", "02:00:00:00:00:01", "10.0.0.2", "02:00:00:00:00:02",
+        state_dir=tmp_path,
+        runner=_FakeRunner(),
+        socket_factory=_fake_socket_factory(),
+        clock=lambda: 1000.0,
+        gateway_ipv6=gateway_ipv6 if ipv6 else None,
+        local_ipv6=local_ipv6 if ipv6 else None,
+        state_store=state_store,
+        forwarding=fwd or _FakeFwd(),
+    )
+    rt._build_components()
+    return rt
+
+
+def _store(tmp_path, *, alive=False):
+    return RuntimeStateStore(tmp_path / "state.json", is_pid_alive=lambda pid: alive)
 
 
 def _fake_socket_factory():
@@ -24,11 +72,151 @@ def _fake_socket_factory():
 
 
 def _make_runtime():
+    import tempfile
     return NetworkRuntime.create(
         "eth0", "10.0.0.1", "02:00:00:00:00:01", "10.0.0.2",
         runner=_FakeRunner(),
         socket_factory=_fake_socket_factory(),
+        state_dir=Path(tempfile.mkdtemp()),
+        forwarding=_FakeFwd(),
     )
+
+
+def test_spoofer_ipv6_hooks_only_when_both_link_locals_present(tmp_path):
+    rt = _runtime(tmp_path)
+    assert rt.spoofer._enable_forwarding is not None
+    assert rt.spoofer._restore_forwarding is not None
+    no_gw = _runtime(tmp_path, gateway_ipv6=None)
+    assert no_gw.spoofer._enable_forwarding is None
+    assert no_gw.spoofer._restore_forwarding is None
+    no_local = _runtime(tmp_path, local_ipv6=None)
+    assert no_local.spoofer._enable_forwarding is None
+
+
+def test_missing_link_local_never_enables_forwarding(tmp_path):
+    fwd = _FakeFwd()
+    rt = _runtime(tmp_path, fwd=fwd, local_ipv6=None)
+    rt.prepare()
+    assert rt.spoofer._enable_forwarding is None
+    assert fwd.writes == []
+
+
+def test_prepare_marker_saved_with_originals_before_any_write(tmp_path):
+    store = _store(tmp_path)
+
+    class _Spy(_FakeFwd):
+        def write_ipv4(self, value):
+            assert store.load() is not None, "marker must precede kernel mutation"
+            super().write_ipv4(value)
+
+    fwd = _Spy(ipv4=0, ipv6=1)
+    rt = _runtime(tmp_path, fwd=fwd, state_store=store)
+    rt.prepare()
+    marker = store.load()
+    assert marker is not None
+    assert marker.pid == os.getpid()
+    assert marker.interface == "eth0"
+    assert marker.original_ipv4_forward == 0
+    assert marker.original_ipv6_iface_forward == 1
+    fwd.write_ipv4(1)  # simulates initialize() enabling ip_forward after claim
+
+
+def test_shutdown_restores_original_forwarding_and_clears_marker(tmp_path):
+    store = _store(tmp_path)
+    fwd = _FakeFwd(ipv4=0, ipv6=0)
+    rt = _runtime(tmp_path, fwd=fwd, state_store=store)
+    rt.start()
+    fwd.write_ipv4(1)
+    fwd.write_ipv6(1)
+    rt.shutdown()
+    assert fwd.ipv4 == 0
+    assert fwd.ipv6 == 0
+    assert store.load() is None
+
+
+def test_start_recovers_dead_predecessor_marker_first(tmp_path):
+    from evillimiter.networking.state_marker import RuntimeOwnership, SCHEMA_VERSION
+    store = _store(tmp_path, alive=False)
+    store.save(RuntimeOwnership(SCHEMA_VERSION, 4242, "eth0", 0, 0))
+    fwd = _FakeFwd(ipv4=1, ipv6=0)
+    rt = _runtime(tmp_path, fwd=fwd, state_store=store)
+    rt.start()
+    assert ("ipv4", 0) in fwd.writes  # predecessor's forwarding restored
+    marker = store.load()
+    assert marker is not None and marker.pid == os.getpid()
+    rt.shutdown()
+
+
+def test_prepare_refuses_live_predecessor(tmp_path):
+    from evillimiter.networking.state_marker import RuntimeOwnership, SCHEMA_VERSION
+    store = _store(tmp_path, alive=True)
+    store.save(RuntimeOwnership(SCHEMA_VERSION, 4242, "eth0", 0, 0))
+    rt = _runtime(tmp_path, state_store=store)
+    with pytest.raises(RuntimeError):
+        rt.prepare()
+    assert store.load().pid == 4242  # live marker untouched
+
+
+def test_preflight_legacy_root_fails_with_flush_hint(tmp_path, monkeypatch):
+    rt = _runtime(tmp_path)
+    monkeypatch.setattr(rt._tc, "probe_root", lambda: RootState.LEGACY)
+    report = rt.preflight()
+    assert report.ok is False
+    assert any("--flush" in m for m in report.messages)
+
+
+def test_preflight_foreign_root_fails(tmp_path, monkeypatch):
+    rt = _runtime(tmp_path)
+    monkeypatch.setattr(rt._tc, "probe_root", lambda: RootState.FOREIGN)
+    report = rt.preflight()
+    assert report.ok is False
+    assert any("not owned" in m for m in report.messages)
+
+
+@pytest.mark.parametrize("state", [RootState.ABSENT, RootState.OWNED])
+def test_preflight_absent_or_owned_root_ok(tmp_path, monkeypatch, state):
+    rt = _runtime(tmp_path)
+    monkeypatch.setattr(rt._tc, "probe_root", lambda: state)
+    assert rt.preflight().ok is True
+
+
+def test_registry_and_scanner_share_injected_clock(tmp_path):
+    rt = _runtime(tmp_path)
+    assert rt.registry._clock is rt._clock
+    assert rt.scanner._clock is rt._clock
+
+
+def test_create_forwards_clock(tmp_path):
+    clk = lambda: 5.0
+    rt = NetworkRuntime.create(
+        "eth0", "10.0.0.1", "02:00:00:00:00:01", "10.0.0.2",
+        runner=_FakeRunner(), socket_factory=_fake_socket_factory(),
+        state_dir=tmp_path, clock=clk, forwarding=_FakeFwd(),
+    )
+    assert rt.registry._clock is clk
+
+
+def test_cli_flush_calls_janitor_flush(monkeypatch):
+    import sys
+    import types
+    import shutil
+    calls = []
+
+    class _FakeJanitor:
+        def __init__(self, interface, runner=None, **kwargs):
+            calls.append(("init", interface))
+
+        def flush(self):
+            calls.append(("flush",))
+            return types.SimpleNamespace(warnings=[])
+
+    fake = types.ModuleType("evillimiter.networking.janitor")
+    fake.NetworkJanitor = _FakeJanitor
+    monkeypatch.setitem(sys.modules, "evillimiter.networking.janitor", fake)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    from evillimiter import evillimiter as cli
+    assert cli._run_janitor_flush("eth0") is True
+    assert ("flush",) in calls
 
 
 def test_create_returns_runtime_with_fields():
@@ -193,3 +381,83 @@ def test_runtime_monitor_snapshot_no_side_effects():
     snap3 = runtime.monitor.get(h)
     assert snap3 == snap
     runtime.shutdown()
+
+
+def test_spoofer_no_hooks_when_v6_mitm_unavailable(tmp_path):
+    fwd = _FakeFwd()
+    rt = _runtime(tmp_path, fwd=fwd, ipv6=False)
+    assert rt.spoofer._enable_forwarding is None
+    assert rt.spoofer._restore_forwarding is None
+    rt.prepare()
+    assert fwd.writes == []
+
+
+def test_spoofer_hooks_bound_when_v6_mitm_available(tmp_path):
+    fwd = _FakeFwd()
+    rt = _runtime(tmp_path, fwd=fwd)
+    assert rt.spoofer._enable_forwarding is not None
+    assert rt.spoofer._restore_forwarding is not None
+    rt.shutdown()
+
+
+def test_prepare_saves_marker_with_originals_before_any_write(tmp_path):
+    store = _store(tmp_path)
+    fwd = _FakeFwd(ipv4=0, ipv6=1)
+    orig_write4 = fwd.write_ipv4
+
+    def guarded4(v):
+        m = store.load()
+        assert m is not None, "marker must be saved before kernel write"
+        assert m.original_ipv4_forward == 0
+        assert m.original_ipv6_iface_forward == 1
+        orig_write4(v)
+
+    fwd.write_ipv4 = guarded4
+    rt = _runtime(tmp_path, fwd=fwd, state_store=store)
+    rt.prepare()
+    assert store.load().pid == os.getpid()
+
+
+def test_prepare_recover_before_claim(tmp_path):
+    store = _store(tmp_path, alive=False)
+    fwd = _FakeFwd(ipv4=1, ipv6=0)
+    rt = _runtime(tmp_path, fwd=fwd, state_store=store)
+    rt.prepare()
+    marker = store.load()
+    assert marker.pid == os.getpid()
+    assert ("ipv4", 1) not in fwd.writes  # our originals, no predecessor
+    rt.shutdown()
+
+
+def test_prepare_recover_restores_dead_predecessor(tmp_path):
+    store = _store(tmp_path, alive=False)
+    from evillimiter.networking.state_marker import RuntimeOwnership, SCHEMA_VERSION
+    store.save(RuntimeOwnership(SCHEMA_VERSION, 999999, "eth0", 0, 0))
+    fwd = _FakeFwd(ipv4=1, ipv6=0)
+    rt = _runtime(tmp_path, fwd=fwd, state_store=store)
+    rt.prepare()
+    assert ("ipv4", 0) in fwd.writes
+    assert store.load().pid == os.getpid()
+
+
+def test_shutdown_restores_original_forwarding(tmp_path):
+    store = _store(tmp_path)
+    fwd = _FakeFwd(ipv4=0, ipv6=0)
+    rt = _runtime(tmp_path, fwd=fwd, state_store=store)
+    rt.start()
+    fwd.write_ipv4(1)
+    fwd.write_ipv6(1)
+    rt.shutdown()
+    assert fwd.ipv4 == 0
+    assert fwd.ipv6 == 0
+    assert store.load() is None
+
+
+def test_shutdown_twice_no_write(tmp_path):
+    store = _store(tmp_path)
+    fwd = _FakeFwd(ipv4=0, ipv6=0)
+    rt = _runtime(tmp_path, fwd=fwd, state_store=store)
+    rt.start()
+    rt.shutdown()
+    rt.shutdown()
+    assert fwd.writes.count(("ipv4", 0)) == 1

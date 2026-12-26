@@ -8,6 +8,8 @@ Shutdown is the reverse: policy_manager -> controller -> watcher -> tracker
 from __future__ import annotations
 
 import logging
+import os
+import shutil
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +17,14 @@ from typing import Any, Callable, Optional
 
 from evillimiter.networking.command_runner import CommandRunner
 from evillimiter.networking.controller import HostController
+from evillimiter.networking.firewall import make_firewall_backend
+from evillimiter.networking.janitor import FlushReport, NetworkJanitor
+from evillimiter.networking.state_marker import (
+    SCHEMA_VERSION,
+    RuntimeOwnership,
+    RuntimeStateStore,
+)
+from evillimiter.networking.traffic_control import RootState, TcController
 from evillimiter.networking.discovery import DiscoveryEngine
 from evillimiter.networking.enrich import HostEnricher
 from evillimiter.networking.host_registry import HostRegistry
@@ -48,6 +58,30 @@ class PreflightReport:
     messages: tuple
 
 
+class ForwardingIO:
+    """Read/write the two forwarding sysctls. Injectable for unit tests."""
+
+    def __init__(self, interface: str) -> None:
+        self._v4 = "/proc/sys/net/ipv4/ip_forward"
+        self._v6 = f"/proc/sys/net/ipv6/conf/{interface}/forwarding"
+
+    def read_ipv4(self) -> int:
+        with open(self._v4) as f:
+            return int(f.read().strip())
+
+    def write_ipv4(self, value: int) -> None:
+        with open(self._v4, "w") as f:
+            f.write(str(value))
+
+    def read_ipv6(self) -> int:
+        with open(self._v6) as f:
+            return int(f.read().strip())
+
+    def write_ipv6(self, value: int) -> None:
+        with open(self._v6, "w") as f:
+            f.write(str(value))
+
+
 class NetworkRuntime:
     """Owns every networking component; start/shutdown are idempotent."""
 
@@ -65,6 +99,8 @@ class NetworkRuntime:
         clock: Optional[Callable] = None,
         gateway_ipv6: Optional[str] = None,
         local_ipv6: Optional[str] = None,
+        state_store: Optional[RuntimeStateStore] = None,
+        forwarding: Optional[ForwardingIO] = None,
     ) -> None:
         import time
         if clock is None:
@@ -82,6 +118,16 @@ class NetworkRuntime:
         self._lock = threading.RLock()
         self._started = False
         self._shut_down = False
+        if state_store is None:
+            state_store = (
+                RuntimeStateStore(Path(state_dir) / "state.json")
+                if state_dir is not None
+                else RuntimeStateStore()
+            )
+        self._state_store = state_store
+        self._forwarding = forwarding or ForwardingIO(interface)
+        self._marker_claimed = False
+        self._marker_orig_ipv6 = 0
 
         # --- components (constructed in create()) ---
         self._bus: Optional[PacketBus] = None
@@ -113,6 +159,11 @@ class NetworkRuntime:
         state_dir: Optional[Path] = None,
         runner: Optional[CommandRunner] = None,
         socket_factory: Optional[Callable] = None,
+        clock: Optional[Callable] = None,
+        gateway_ipv6: Optional[str] = None,
+        local_ipv6: Optional[str] = None,
+        state_store: Optional[RuntimeStateStore] = None,
+        forwarding: Optional[ForwardingIO] = None,
     ) -> "NetworkRuntime":
         """Build and fully wire a NetworkRuntime.
 
@@ -141,8 +192,11 @@ class NetworkRuntime:
             state_dir=state_dir,
             runner=runner,
             socket_factory=socket_factory,
+            clock=clock,
             gateway_ipv6=gateway_ipv6,
             local_ipv6=local_ipv6,
+            state_store=state_store,
+            forwarding=forwarding,
         )
         runtime._build_components()
         return runtime
@@ -182,9 +236,8 @@ class NetworkRuntime:
             socket_factory=self._socket_factory,
         )
 
-        # 2. Registry (shared clock: time.time domain)
-        import time as _time
-        self._registry = HostRegistry(clock=_time.time)
+        # 2. Registry (shared clock: injected, time.time domain by default)
+        self._registry = HostRegistry(clock=self._clock)
 
         # 3. Discovery engine (passive observation)
         self._discovery = DiscoveryEngine(self._bus, self._registry)
@@ -202,7 +255,7 @@ class NetworkRuntime:
         # 6. MAC tracker (bus-driven)
         self._tracker = MACAddressTracker(self._bus)
 
-        # 7. Host scanner (registry-backed)
+        # 7. Host scanner (registry-backed, same clock domain as registry)
         self._scanner = HostScanner(
             iface,
             self._gateway_ip,
@@ -212,6 +265,7 @@ class NetworkRuntime:
             runner,
             self._registry,
             enricher=self._enricher,
+            clock=self._clock,
         )
 
         # 8. Host watcher (bus-driven reconnect detection)
@@ -221,7 +275,10 @@ class NetworkRuntime:
             self._scanner,
         )
 
-        # 9. Spoofer (ARP/NDP intercept)
+        # 9. Spoofer (ARP/NDP intercept). IPv6 forwarding hooks only when
+        # both link-local addresses exist; otherwise v6 MITM is off and
+        # forwarding is never touched for v6.
+        v6 = self.ipv6_mitm_available
         self._spoofer = ARPSpoofer(
             iface,
             self._gateway_ip,
@@ -231,15 +288,21 @@ class NetworkRuntime:
             local_ipv6=self.local_ipv6,
             monitor=self._monitor,
             socket_factory=self._socket_factory,
+            enable_ipv6_forwarding=self._enable_ipv6_forwarding if v6 else None,
+            restore_ipv6_forwarding=self._restore_ipv6_forwarding if v6 else None,
         )
 
-        # 10. Limiter (firewall + tc)
+        # 10. TC controller (owns root 10:) shared by limiter and janitor
+        self._tc = TcController(iface, runner)
+
+        # 11. Limiter (firewall + tc)
         self._limiter = Limiter(
             iface,
             runner,
+            tc=self._tc,
         )
 
-        # 11. Host controller (serialized worker)
+        # 12. Host controller (serialized worker)
         self._controller = HostController(
             iface,
             self._gateway_ip,
@@ -254,7 +317,7 @@ class NetworkRuntime:
             self._watcher,
         )
 
-        # 12. Policy store + manager
+        # 13. Policy store + manager
         self._store = PolicyStore(state_dir=self._state_dir)
         self._policy_manager = PolicyManager(
             self._store,
@@ -264,7 +327,26 @@ class NetworkRuntime:
             protected=(self._gateway_ip, self._attacker_ip),
         )
 
-    # -- lifecycle ----------------------------------------------------------
+        # 14. Janitor (owned-state recovery/flush)
+        self._janitor = NetworkJanitor(
+            iface,
+            runner,
+            firewall=make_firewall_backend(runner),
+            tc=self._tc,
+            state_store=self._state_store or RuntimeStateStore(),
+            forward_reader=self._forwarding.read_ipv4,
+            ipv6_forward_reader=self._forwarding.read_ipv6,
+            forward_writer=self._forwarding.write_ipv4,
+            ipv6_forward_writer=self._forwarding.write_ipv6,
+        )
+
+    # -- forwarding hooks (IPv6, bound only when v6 MITM is available) -----
+
+    def _enable_ipv6_forwarding(self) -> None:
+        self._forwarding.write_ipv6(1)
+
+    def _restore_ipv6_forwarding(self) -> None:
+        self._forwarding.write_ipv6(self._marker_orig_ipv6)
 
     def start(self) -> None:
         """Start all components in order. Idempotent."""
@@ -274,6 +356,8 @@ class NetworkRuntime:
             if self._shut_down:
                 raise RuntimeError("runtime is shut down")
             self._started = True
+
+        self.prepare()
 
         # bus
         self._bus.start()
@@ -291,6 +375,42 @@ class NetworkRuntime:
         # policy manager: load persisted state + set as provider
         self._policy_manager.load()
         self._controller.set_policy_provider(self._policy_manager)
+
+    def prepare(self) -> None:
+        """Recover a dead predecessor's state, then claim the marker.
+
+        Must run before any kernel mutation (e.g. ``initialize()`` enabling
+        ip_forward). Refuses when a live predecessor owns the interface.
+        """
+        with self._lock:
+            if self._marker_claimed:
+                return
+            self._janitor.recover()
+            if self._state_store.load() is not None:
+                raise RuntimeError(
+                    "runtime marker still present (live pid or other interface); refusing to start"
+                )
+            ipv4 = self._forwarding.read_ipv4()
+            ipv6 = self._forwarding.read_ipv6() if self.ipv6_mitm_available else 0
+            self._marker_orig_ipv6 = ipv6
+            self._state_store.save(
+                RuntimeOwnership(
+                    schema_version=SCHEMA_VERSION,
+                    pid=os.getpid(),
+                    interface=self._interface,
+                    original_ipv4_forward=ipv4,
+                    original_ipv6_iface_forward=ipv6,
+                )
+            )
+            self._marker_claimed = True
+
+    def _restore_forwarding_from_marker(self) -> None:
+        marker = self._state_store.load()
+        if marker is None:
+            return
+        self._forwarding.write_ipv4(marker.original_ipv4_forward)
+        if self.ipv6_mitm_available:
+            self._forwarding.write_ipv6(marker.original_ipv6_iface_forward)
 
     def shutdown(self) -> None:
         """Stop all components in reverse order. Idempotent."""
@@ -347,19 +467,35 @@ class NetworkRuntime:
         except Exception:
             logger.exception("bus stop failed")
 
+        # restore kernel forwarding from our marker, then clear it
+        try:
+            self._restore_forwarding_from_marker()
+            self._state_store.clear()
+        except Exception:
+            logger.exception("forwarding restore / marker clear failed")
+
     def preflight(self) -> PreflightReport:
-        """Check required tools are available before starting."""
+        """Check required tools and tc root ownership before starting."""
         missing = []
         messages = []
 
-        # Check required binaries
-        import shutil
         for tool in ("tc", "iptables", "ipset"):
             if shutil.which(tool) is None:
                 missing.append(tool)
                 messages.append(f"missing required tool: {tool}")
 
-        ok = len(missing) == 0
+        if not missing:
+            state = self._tc.probe_root()
+            if state is RootState.LEGACY:
+                messages.append(
+                    f"legacy tc root 1: found on {self._interface}; run 'evillimiter --flush' to remove it"
+                )
+            elif state is RootState.FOREIGN:
+                messages.append(
+                    f"tc root on {self._interface} is not owned by evillimiter; refusing to touch it"
+                )
+
+        ok = not messages
         return PreflightReport(ok=ok, missing_tools=tuple(missing), messages=tuple(messages))
 
     @property

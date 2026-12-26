@@ -128,26 +128,44 @@ def parse_arguments():
     return parser.parse_args()
 
 
-def _run_janitor_flush(interface: str) -> None:
-    """Call NetworkJanitor.flush if the module exists; no-op otherwise."""
+def _run_janitor_flush(interface: str) -> bool:
+    """Explicit cleanup of tool-owned state via NetworkJanitor.flush.
+
+    Preflight-lite first: missing binaries are reported instead of crashing.
+    """
+    import shutil
+    missing = [t for t in ("tc", "iptables", "ipset") if shutil.which(t) is None]
+    if missing:
+        IO.error("missing required tools: {}".format(", ".join(missing)))
+        return False
     try:
         from evillimiter.networking.janitor import NetworkJanitor
     except ImportError:
-        # Task 22 not yet merged; fall back to legacy flush
-        netutils.flush_network_settings(interface)
-        return
-    janitor = NetworkJanitor(interface)
-    janitor.flush()
+        IO.error("janitor module unavailable; cannot flush.")
+        return False
+    from evillimiter.networking.command_runner import CommandRunner
+    from evillimiter.networking.firewall import make_firewall_backend
+    from evillimiter.networking.traffic_control import TcController
+    runner = CommandRunner()
+    janitor = NetworkJanitor(
+        interface, runner,
+        firewall=make_firewall_backend(runner),
+        tc=TcController(interface, runner),
+    )
+    report = janitor.flush()
+    for msg in getattr(report, "warnings", []):
+        IO.warning(msg)
+    return True
 
 
-def _startup_recovery(runtime) -> None:
-    """Run janitor startup recovery if available."""
+def _startup_recovery(runtime) -> bool:
+    """Claim state via runtime.prepare (janitor.recover inside). Never raises."""
     try:
-        from evillimiter.networking.janitor import NetworkJanitor
-    except ImportError:
-        return
-    janitor = NetworkJanitor(runtime.interface)
-    janitor.recover()
+        runtime.prepare()
+        return True
+    except Exception as exc:
+        IO.error("startup recovery failed: {}".format(exc))
+        return False
 
 
 def process_arguments(args):
@@ -234,9 +252,10 @@ def process_arguments(args):
     )
 
     if args.flush:
-        _run_janitor_flush(interface)
+        ok = _run_janitor_flush(interface)
         IO.spacer()
-        IO.ok("flushed network settings")
+        if ok:
+            IO.ok("flushed network settings")
         return
 
     return InitialArguments(
@@ -276,16 +295,12 @@ def apply_arguments(args):
     report = runtime.preflight()
     if not report.ok:
         for msg in report.messages:
-            IO.warning(msg)
-        IO.error(
-            "preflight failed: missing tools: {}".format(
-                ", ".join(report.missing_tools)
-            )
-        )
+            IO.error(msg)
         return None
 
-    # Startup recovery via janitor (no-op if module absent)
-    _startup_recovery(runtime)
+    # Startup recovery: claim marker before any kernel mutation; never crash.
+    if not _startup_recovery(runtime):
+        return None
 
     # Stash the runtime on the args tuple so run() can wire it into MainMenu
     args = args._replace(runtime=runtime) if hasattr(args, "_replace") else args
@@ -300,15 +315,9 @@ def apply_arguments(args):
 def initialize(interface):
     """
     Sets up requirements, e.g. IP-Forwarding.
-    Preflight is handled by apply_arguments; this only performs kernel setup.
+    Preflight is handled by apply_arguments; the tc root is owned by the
+    runtime's TcController (created on demand), not created here.
     """
-    if not netutils.create_qdisc_root(interface):
-        IO.spacer()
-        IO.error(
-            "qdisc root handle could not be created. maybe flush network settings (--flush)."
-        )
-        return False
-
     if not netutils.enable_ip_forwarding():
         IO.spacer()
         IO.error("ip forwarding could not be enabled.")
@@ -355,12 +364,7 @@ def run():
     if resolved is None:
         return
 
-    # --flush path: process_arguments returned None after flush; exit cleanly
-    # (apply_arguments returns None only on failure; --flush early-returns None
-    #  from process_arguments, so check flush flag explicitly)
-    if args.flush:
-        return
-
+    # --flush exits before the menu; only reach here when flush was not requested.
     # Build the menu, injecting the runtime from apply_arguments when available
     runtime = getattr(resolved, "runtime", None)
 
