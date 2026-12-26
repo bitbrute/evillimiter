@@ -737,13 +737,11 @@ class MainMenu(CommandMenu):
             IO.error("--duration must be positive")
             return
 
-        # Register targets so the monitor tracks them
+        # Register targets so the monitor tracks them. The controller owns the
+        # tracker subscription (reconcile path, Task 18 E7) for monitored
+        # hosts, so no menu-local tracker callback is registered here.
         for h in targets:
             self.runtime.monitor.add(h)
-            try:
-                self.runtime.tracker.add_host(h, self._on_ip_change)
-            except Exception:
-                pass
 
         prev = {h: self.runtime.monitor.snapshot(h) for h in targets}
         IO.ok("analyzing {} host(s) for {}s...".format(len(targets), duration))
@@ -764,10 +762,10 @@ class MainMenu(CommandMenu):
             upload_chart.add_value(up_delta, label, up_delta)
             download_chart.add_value(dn_delta, label, dn_delta)
 
-        # Cleanup: remove from monitor/tracker
+        # Cleanup: remove from monitor. Tracker subscription is owned by the
+        # controller, so only monitor removal is needed here.
         for h in targets:
             self.runtime.monitor.remove(h)
-            self.runtime.tracker.remove_host(h)
 
         from terminaltables import SingleTable
         up_table = SingleTable([[upload_chart.get()]], "Upload (delta)")
@@ -984,24 +982,8 @@ class MainMenu(CommandMenu):
         table = SingleTable(rows, "Audit (last {})".format(limit_val))
         IO.print(table.table)
 
-    def _on_ip_change(self, host, old_ip: str, new_ip: str) -> None:
-        """Tracker callback: ENQUEUE a reconcile via the controller (Task 18 E7)."""
-        try:
-            self.runtime.controller.enqueue(
-                lambda: self._reconcile_ip_change(host, old_ip, new_ip)
-            )
-        except Exception:
-            pass
-
-    def _reconcile_ip_change(self, host, old_ip: str, new_ip: str) -> None:
-        """Worker-thread reconcile for a tracker-observed IP change."""
-        from evillimiter.networking.policy_model import HostAddress
-        old_addrs = [HostAddress(4, old_ip)] if old_ip else []
-        new_addrs = [HostAddress(4, new_ip)] if new_ip else []
-        self.runtime.controller.handle_addresses_changed(host, old_addrs, new_addrs)
-        # Update the registry observation
-        obs = HostObservation(mac=host.mac, addresses=tuple(new_addrs), observed_at=time.time())
-        self.runtime.registry.observe(obs)
+    # Tracker IP-change reconcile is owned by the controller (Task 18 E7);
+    # the menu no longer registers its own tracker callback.
 
     # ------------------------------------------------------------------
     # Existing handlers (unchanged behaviour)

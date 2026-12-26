@@ -17,8 +17,8 @@ import threading
 import time
 from typing import Any, Callable, Optional, Protocol, TypeVar
 
-from evillimiter.networking.host import Host, HostState, HostUpdate, HostUpdateKind
-from evillimiter.networking.policy_model import Direction, PolicyKind, PolicySpec
+from evillimiter.networking.host import Host, HostObservation, HostState, HostUpdate, HostUpdateKind
+from evillimiter.networking.policy_model import Direction, HostAddress, PolicyKind, PolicySpec
 
 logger = logging.getLogger(__name__)
 
@@ -386,9 +386,36 @@ class HostController:
             raise errors[0]
 
     def _on_ip_change(self, host: Host, old_ip: str, new_ip: str) -> None:
-        # Bus-thread callback: observation only, no kernel or component calls.
-        # Tracker-driven reconciliation is deferred to Task 21.
-        logger.debug("[HostController] tracker saw %s move %s -> %s", host.mac, old_ip, new_ip)
+        """Bus-thread tracker callback: enqueue-only.
+
+        Task 18 E7 (ruling 2) hard requirement: the reconcile must run on the
+        worker thread via enqueue, not log-only. The body is a single
+        ``enqueue`` call — no component or kernel calls on the bus thread.
+        """
+        old_addrs = [HostAddress(4, old_ip)] if old_ip else []
+        new_addrs = [HostAddress(4, new_ip)] if new_ip else []
+        self.enqueue(
+            lambda: self._reconcile_ip_change(host, old_addrs, new_addrs)
+        )
+
+    def _reconcile_ip_change(
+        self, host: Host, old_addrs: list, new_addrs: list
+    ) -> None:
+        """Worker-thread reconcile for a tracker-observed IP move.
+
+        Runs the addresses-changed path (spoofer/limiter/monitor refresh) and
+        records the observation in the registry.
+        """
+        old_t, new_t = tuple(old_addrs), tuple(new_addrs)
+        if old_t == new_t:
+            return
+        self._do_addresses(host, old_t, new_t)
+        obs = HostObservation(
+            mac=host.mac,
+            addresses=new_t,
+            observed_at=self._clock(),
+        )
+        self._registry.observe(obs)
 
     def _notify_provider(self, method: str, host: Host) -> None:
         provider = self._provider

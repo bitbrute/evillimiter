@@ -8,7 +8,7 @@ import time
 import pytest
 
 from evillimiter.networking.controller import HostController
-from evillimiter.networking.host import Host, HostState, HostUpdate, HostUpdateKind
+from evillimiter.networking.host import Host, HostObservation, HostState, HostUpdate, HostUpdateKind
 from evillimiter.networking.policy_model import Direction, HostAddress, PolicyKind, PolicySpec
 
 GW_IP, GW_MAC, ATK_IP = "192.168.1.1", "02:00:00:00:00:01", "192.168.1.2"
@@ -110,6 +110,7 @@ class FakeRegistry:
         self.listener = None
         self.sweeps = []
         self.prunes = []
+        self.observed = []
 
     def add_listener(self, cb):
         self.listener = cb
@@ -123,6 +124,11 @@ class FakeRegistry:
     def prune_addresses(self, now, **_):
         self.prunes.append(now)
         self._log.add("registry.prune_addresses", now)
+
+    def observe(self, obs):
+        """Record an observation. No listener re-emit (no re-entrant loop)."""
+        self._log.add("registry.observe", obs.mac, tuple(obs.addresses))
+        self.observed.append(obs)
 
     def emit(self, update):
         self.listener(update)
@@ -603,10 +609,41 @@ def test_bus_callback_performs_no_component_calls():
         harness.controller.apply_effective(host, Direction.BOTH, BLOCK)
         callback = harness.tracker.callbacks[host.mac]
         harness.clear_log()
+        # The bus-thread callback must only enqueue; no component or kernel
+        # calls may run on the bus thread itself.
         bus_thread = threading.Thread(target=callback, args=(host, "192.168.1.10", "192.168.1.99"))
         bus_thread.start()
         bus_thread.join(timeout=2.0)
         assert harness.log.calls == []
+        # The enqueued reconcile runs on the worker thread and refreshes the
+        # spoofer with the new address (Task 18 E7: enqueue, not log-only).
+        harness.flush()
+        assert "spoofer.update_host" in harness.names()
+    finally:
+        harness.controller.shutdown()
+
+def test_tracker_ip_move_enqueues_reconcile():
+    """A tracker-observed IP move on a registered (non-analyze) host must
+    enqueue an addresses-changed reconcile that runs on the worker thread.
+
+    RED before the E7 fix: the old log-only callback never called
+    _do_addresses, so spoofer.update_host was absent from the log.
+    """
+    harness = _harness_with_tracker().start()
+    try:
+        host = make_host(addresses=(V4_A,))
+        harness.controller.register_host(host)
+        harness.controller.apply_effective(host, Direction.BOTH, BLOCK)
+        callback = harness.tracker.callbacks[host.mac]
+        harness.clear_log()
+        bus_thread = threading.Thread(target=callback, args=(host, "192.168.1.10", "192.168.1.99"))
+        bus_thread.start()
+        bus_thread.join(timeout=2.0)
+        harness.flush()
+        names = harness.names()
+        assert "spoofer.update_host" in names
+        assert "monitor.replace_addresses" in names
+        assert "registry.observe" in names
     finally:
         harness.controller.shutdown()
 
