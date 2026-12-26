@@ -113,15 +113,18 @@ def exists_interface(interface):
     return interface in netifaces.interfaces()
 
 
-def flush_network_settings(interface):
-    """
-    Performs a safe, surgical cleanup of the tool-owned qdisc state.
+def flush_network_settings(interface, runner=None, state_store=None):
+    """Surgical cleanup of tool-owned network state via NetworkJanitor.
 
-    This intentionally avoids global iptables flushes so Docker, KVM/QEMU,
-    and host routing chains remain untouched.
+    Delegates to :class:`~evillimiter.networking.janitor.NetworkJanitor.flush`.
+    Returns a :class:`~evillimiter.networking.janitor.FlushReport`.
     """
-    # Delete the root qdisc for the given interface only.
-    shell.execute_suppressed(RuleGenerator.tc_root_del(interface))
+    from evillimiter.networking.command_runner import CommandRunner
+    from evillimiter.networking.janitor import NetworkJanitor
+
+    runner = runner or CommandRunner()
+    janitor = NetworkJanitor(interface, runner, state_store=state_store)
+    return janitor.flush()
 
 
 def validate_ip_address(ip):
@@ -132,15 +135,43 @@ def validate_mac_address(mac):
     return re.match(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$", mac) is not None
 
 
-def create_qdisc_root(interface):
+def create_qdisc_root(interface, runner=None):
+    """Create the tool-owned tc root qdisc via TcController.
+
+    Delegates to :class:`~evillimiter.networking.traffic_control.TcController`
+    which owns root handle ``10:`` and the reserved default class ``10:30``.
+    Returns True on success, False otherwise.
     """
-    Creates a root htb qdisc in traffic control for a given interface
-    """
-    return shell.execute_suppressed(RuleGenerator.tc_root_add(interface)) == 0
+    from evillimiter.networking.command_runner import CommandRunner
+    from evillimiter.networking.traffic_control import TcController
+
+    runner = runner or CommandRunner()
+    tc = TcController(interface, runner)
+    try:
+        tc.ensure_root()
+        return True
+    except Exception:
+        return False
 
 
-def delete_qdisc_root(interface):
-    return shell.execute_suppressed(RuleGenerator.tc_root_del(interface))
+def delete_qdisc_root(interface, runner=None):
+    """Delete the tool-owned tc root qdisc via TcController.
+
+    Delegates to :class:`~evillimiter.networking.traffic_control.TcController`
+    (only when probed as OWNED; returns False for FOREIGN/LEGACY/ABSENT).
+    """
+    from evillimiter.networking.command_runner import CommandRunner
+    from evillimiter.networking.traffic_control import TcController, RootState
+
+    runner = runner or CommandRunner()
+    tc = TcController(interface, runner)
+    try:
+        if tc.probe_root() is RootState.OWNED:
+            tc.cleanup_owned()
+            return 0
+        return 1
+    except Exception:
+        return 1
 
 
 def enable_ip_forwarding():
