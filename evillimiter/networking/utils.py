@@ -121,26 +121,6 @@ def validate_mac_address(mac):
     return re.match(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$", mac) is not None
 
 
-def delete_qdisc_root(interface, runner=None):
-    """Delete the tool-owned tc root qdisc via TcController.
-
-    Delegates to :class:`~evillimiter.networking.traffic_control.TcController`
-    (only when probed as OWNED; returns False for FOREIGN/LEGACY/ABSENT).
-    """
-    from evillimiter.networking.command_runner import CommandRunner
-    from evillimiter.networking.traffic_control import TcController, RootState
-
-    runner = runner or CommandRunner()
-    tc = TcController(interface, runner)
-    try:
-        if tc.probe_root() is RootState.OWNED:
-            tc.cleanup_owned()
-            return 0
-        return 1
-    except Exception:
-        return 1
-
-
 def enable_ip_forwarding():
     return (
         shell.execute_suppressed(["sysctl", "-w", "{}=1".format(IP_FORWARD_LOC)]) == 0

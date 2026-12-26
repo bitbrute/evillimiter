@@ -43,7 +43,7 @@ import evillimiter.networking.utils as netutils
 from evillimiter.menus.main_menu import MainMenu
 from evillimiter.console.banner import get_main_banner
 from evillimiter.console.io import IO
-from evillimiter.networking.cleanup import initialize_cleanup, get_cleanup_manager
+from evillimiter.networking.cleanup import initialize_cleanup
 
 InitialArguments = collections.namedtuple(
     "InitialArguments", "interface, gateway_ip, netmask, gateway_mac, attacker_ip"
@@ -330,21 +330,6 @@ def initialize(interface):
         return False
 
     return True
-
-
-def cleanup(interface):
-    """
-    Resets what has been initialized
-    """
-    cleanup_mgr = get_cleanup_manager()
-    if cleanup_mgr is not None:
-        cleanup_mgr.perform_cleanup()
-        return
-
-    # Safe fallback: delete only the tool-owned qdisc. We intentionally avoid
-    # touching iptables chains or toggling ip_forward because the original
-    # state is unknown at this point.
-    netutils.delete_qdisc_root(interface)
 
 
 def run():
