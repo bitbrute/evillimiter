@@ -208,7 +208,7 @@ def test_cli_flush_calls_janitor_flush(monkeypatch):
 
         def flush(self):
             calls.append(("flush",))
-            return types.SimpleNamespace(warnings=[])
+            return types.SimpleNamespace(warnings=[], refused=False)
 
     fake = types.ModuleType("evillimiter.networking.janitor")
     fake.NetworkJanitor = _FakeJanitor
@@ -534,7 +534,7 @@ def _patch_flush_env(monkeypatch, report):
 
 def test_flush_refusal_exits_nonzero_and_prints_no_success(monkeypatch):
     from evillimiter.networking.janitor import FlushReport
-    report = FlushReport(warnings=[
+    report = FlushReport(refused=True, warnings=[
         "runtime marker pid 4242 is still alive on eth0; refusing to flush"])
     cli, oks = _patch_flush_env(monkeypatch, report)
     with pytest.raises(SystemExit) as exc:

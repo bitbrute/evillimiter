@@ -157,10 +157,7 @@ def _run_janitor_flush(interface: str) -> bool:
     report = janitor.flush()
     for msg in getattr(report, "warnings", []):
         IO.warning(msg)
-    # A refusal (live foreign pid or different-interface marker) is the only
-    # warning that means the flush did not happen.
-    refused = any("refusing to flush" in w for w in report.warnings)
-    return not refused
+    return not report.refused
 
 
 def _register_runtime_shutdown(cleanup_mgr, runtime) -> None:

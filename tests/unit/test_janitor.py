@@ -179,6 +179,7 @@ def test_recover_live_pid_refuses(tmp_path):
     assert not report.forwarding_restored
     assert fwd_state["ipv4"] == 1  # untouched
     assert any("alive" in w for w in report.warnings)
+    assert report.refused is True
     # marker NOT cleared
     assert store.load() is not None
 
@@ -194,6 +195,7 @@ def test_recover_different_interface_refuses(tmp_path):
     report = janitor.recover()
     assert not report.forwarding_restored
     assert any("wlan0" in w for w in report.warnings)
+    assert report.refused is True
     # marker NOT cleared
     assert store.load() is not None
 
@@ -477,6 +479,7 @@ def test_flush_live_foreign_pid_refuses_all_removal(tmp_path):
     assert fwd["ipv4"] == 1, "live foreign owner: forwarding must not be touched"
     assert store.load() is not None, "live foreign owner: marker must remain"
     assert any("alive" in w for w in report.warnings)
+    assert report.refused is True
 
 def test_flush_removes_rules_before_restoring_forwarding_then_clears(tmp_path):
     order = []

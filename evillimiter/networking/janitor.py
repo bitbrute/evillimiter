@@ -50,6 +50,7 @@ class FlushReport:
     qdisc_removed: bool = False
     legacy_qdisc_removed: bool = False
     forwarding_restored: bool = False
+    refused: bool = False
     warnings: List[str] = field(default_factory=list)
 
 
@@ -135,6 +136,7 @@ class NetworkJanitor:
                     f"runtime marker exists for interface {marker.interface!r}, "
                     f"not {self.interface!r}; refusing to recover"
                 )
+                report.refused = True
                 report.warnings.append(msg)
                 log.warning(msg)
                 return report
@@ -144,6 +146,7 @@ class NetworkJanitor:
                     f"runtime marker pid {marker.pid} is still alive on "
                     f"{self.interface}; refusing to recover"
                 )
+                report.refused = True
                 report.warnings.append(msg)
                 log.warning(msg)
                 return report
@@ -178,6 +181,7 @@ class NetworkJanitor:
                     f"runtime marker exists for interface {marker.interface!r}, "
                     f"not {self.interface!r}; refusing to flush"
                 )
+                report.refused = True
                 report.warnings.append(msg)
                 log.warning(msg)
                 return report
@@ -187,6 +191,7 @@ class NetworkJanitor:
                     f"runtime marker pid {marker.pid} is still alive on "
                     f"{self.interface}; refusing to flush"
                 )
+                report.refused = True
                 report.warnings.append(msg)
                 log.warning(msg)
                 return report
