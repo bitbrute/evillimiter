@@ -428,3 +428,92 @@ def test_owned_root_present_false_when_no_tc(tmp_path):
         ipv6_forward_reader=lambda: 0, ipv6_forward_writer=lambda v: None,
     )
     assert janitor.owned_root_present() is False
+
+
+
+# --- Phase 2 fix round 1: A+E own-pid restore, B optional v6, D flush order ---
+
+def _own_alive_janitor(tmp_path, fwd_ipv4=1):
+    import os
+    store = RuntimeStateStore(
+        path=tmp_path / "state.json",
+        is_pid_alive=lambda p: p == os.getpid(),
+    )
+    store.save(RuntimeOwnership(
+        schema_version=1, pid=os.getpid(), interface=IFACE,
+        original_ipv4_forward=0, original_ipv6_iface_forward=0,
+    ))
+    fwd = _fake_forwarding(tmp_path)
+    fwd[4]["ipv4"] = fwd_ipv4
+    jan = NetworkJanitor(
+        IFACE, FakeCommandRunner(), firewall=FakeFirewall(), tc=None,
+        state_store=store,
+        forward_reader=fwd[0], forward_writer=fwd[1],
+        ipv6_forward_reader=fwd[2], ipv6_forward_writer=fwd[3],
+    )
+    return jan, store, fwd[4]
+
+def test_recover_own_live_pid_restores_forwarding(tmp_path):
+    jan, store, fwd = _own_alive_janitor(tmp_path)
+    report = jan.recover()
+    assert fwd["ipv4"] == 0
+    assert report.forwarding_restored
+    assert store.load() is None
+
+def test_flush_own_live_pid_restores_forwarding(tmp_path):
+    jan, store, fwd = _own_alive_janitor(tmp_path)
+    report = jan.flush()
+    assert fwd["ipv4"] == 0
+    assert report.forwarding_restored
+    assert store.load() is None
+
+def test_flush_live_foreign_pid_refuses_all_removal(tmp_path):
+    fw = FakeFirewall()
+    janitor, store, fwd = _make_janitor(tmp_path, pid=99999, v4=0, v6=0, firewall=fw)
+    fwd["ipv4"] = 1
+    report = janitor.flush()
+    assert fw.remove_calls == 0
+    assert fw.destroy_calls == 0
+    assert fwd["ipv4"] == 1, "live foreign owner: forwarding must not be touched"
+    assert store.load() is not None, "live foreign owner: marker must remain"
+    assert any("alive" in w for w in report.warnings)
+
+def test_flush_removes_rules_before_restoring_forwarding_then_clears(tmp_path):
+    order = []
+
+    class SpyFw(FakeFirewall):
+        def remove_owned_rules(self):
+            order.append("rules")
+        def destroy_owned_sets(self):
+            order.append("sets")
+
+    janitor, store, fwd = _make_janitor(tmp_path, pid=12345, v4=0, v6=0, firewall=SpyFw())
+    real_restore = janitor._restore_forwarding
+    def spy_restore(marker, report):
+        order.append("forwarding")
+        real_restore(marker, report)
+    janitor._restore_forwarding = spy_restore
+    real_delete = janitor._delete_tc_root
+    def spy_delete(report, *, legacy_allowed):
+        order.append("tc_root")
+        real_delete(report, legacy_allowed=legacy_allowed)
+    janitor._delete_tc_root = spy_delete
+    real_clear = janitor.state_store.clear
+    def spy_clear():
+        order.append("clear")
+        real_clear()
+    janitor.state_store.clear = spy_clear
+    janitor.flush()
+    assert order.index("rules") < order.index("forwarding")
+    assert order.index("sets") < order.index("forwarding")
+    assert order.index("tc_root") < order.index("forwarding")
+    assert order.index("forwarding") < order.index("clear")
+
+def test_recover_unknown_v6_never_writes_v6(tmp_path):
+    janitor, store, fwd = _make_janitor(tmp_path, pid=12345, v4=1, v6=None)
+    v6_writes = []
+    janitor._ipv6_forward_writer = lambda v: v6_writes.append(v)
+    report = janitor.recover()
+    assert v6_writes == [], "unknown v6 original must not be written"
+    assert fwd["ipv4"] == 1
+    assert any("ipv6" in w.lower() for w in report.warnings)

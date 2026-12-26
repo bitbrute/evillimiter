@@ -461,3 +461,42 @@ def test_shutdown_twice_no_write(tmp_path):
     rt.shutdown()
     rt.shutdown()
     assert fwd.writes.count(("ipv4", 0)) == 1
+
+
+def test_runtime_shutdown_callback_restores_own_pid_forwarding(tmp_path):
+    """A+E: exit path must restore forwarding for our own live pid."""
+    import os
+    store = RuntimeStateStore(tmp_path / "state.json", is_pid_alive=lambda p: p == os.getpid())
+    fwd = _FakeFwd(ipv4=0, ipv6=0)
+    rt = _runtime(tmp_path, fwd=fwd, state_store=store)
+    rt.prepare()
+    fwd.write_ipv4(1)
+    fwd.write_ipv6(1)
+    rt.shutdown()
+    assert fwd.ipv4 == 0
+    assert fwd.ipv6 == 0
+    assert store.load() is None
+
+
+def test_evillimiter_wires_runtime_shutdown_on_cleanup_manager(monkeypatch, tmp_path):
+    """A+E: CLI must register runtime.shutdown as the cleanup shutdown callback."""
+    from evillimiter import evillimiter as cli
+    registered = []
+
+    class _Mgr:
+        def register_shutdown(self, cb):
+            registered.append(cb)
+        def perform_cleanup(self):
+            pass
+
+    rt = _runtime(tmp_path)
+    cli._register_runtime_shutdown(_Mgr(), rt)
+    assert registered == [rt.shutdown]
+
+
+def test_unknown_v6_original_is_none_and_skips_v6_write(tmp_path):
+    """B: v6 unavailable -> marker stores None, not 0 sentinel."""
+    store = _store(tmp_path)
+    rt = _runtime(tmp_path, ipv6=False, state_store=store)
+    rt.prepare()
+    assert store.load().original_ipv6_iface_forward is None

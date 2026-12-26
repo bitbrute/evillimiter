@@ -28,7 +28,7 @@ class RuntimeOwnership:
     pid: int
     interface: str
     original_ipv4_forward: int
-    original_ipv6_iface_forward: int
+    original_ipv6_iface_forward: Optional[int]  # None = unknown; restore skips v6
     owned_tc_handle: Optional[str] = None
 
 
@@ -80,8 +80,10 @@ class RuntimeStateStore:
                 if f.name == "owned_tc_handle":
                     if value is not None and not isinstance(value, str):
                         raise ValueError("owned_tc_handle must be str or None")
-                elif f.name in ("schema_version", "pid", "original_ipv4_forward",
-                                "original_ipv6_iface_forward"):
+                elif f.name == "original_ipv6_iface_forward":
+                    if value is not None and (not isinstance(value, int) or isinstance(value, bool)):
+                        raise ValueError(f"{f.name} must be int or None")
+                elif f.name in ("schema_version", "pid", "original_ipv4_forward"):
                     if not isinstance(value, int) or isinstance(value, bool):
                         raise ValueError(f"{f.name} must be int")
                 else:

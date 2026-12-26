@@ -138,7 +138,10 @@ def test_initialize_cleanup_returns_manager(tmp_path):
         path=tmp_path / "state.json",
         is_pid_alive=lambda p: False,
     )
-    manager = initialize_cleanup("eth0", verbose=False, state_store=store)
+    manager = initialize_cleanup(
+        "eth0", verbose=False, state_store=store,
+        runner=CommandRunner(dry_run=True),  # atexit must never reach real sudo
+    )
     assert isinstance(manager, CleanupManager)
     assert manager is get_cleanup_manager()
     assert manager._signals_registered
@@ -160,3 +163,18 @@ def test_marker_written_before_cleanup(tmp_path):
     )
     # capture_initial_state was called; no crash means it ran.
     assert manager._initialized
+
+
+def test_initialize_cleanup_accepts_injected_runner(tmp_path):
+    """F: initialize_cleanup passes a runner through; no default runner shells sudo."""
+    CleanupManager._instance = None
+    from evillimiter.networking.command_runner import CommandRunner
+    store = RuntimeStateStore(path=tmp_path / "state.json", is_pid_alive=lambda p: False)
+    runner = CommandRunner(dry_run=True)
+    manager = initialize_cleanup(
+        "eth0", verbose=False, state_store=store, runner=runner,
+    )
+    assert manager._runner is runner
+    manager.perform_cleanup()
+    assert runner.calls == [] or all(c.argv[0] != "sudo" for c in runner.calls)
+    assert all("sudo" not in c.argv for c in runner.calls)

@@ -127,7 +127,7 @@ class NetworkRuntime:
         self._state_store = state_store
         self._forwarding = forwarding or ForwardingIO(interface)
         self._marker_claimed = False
-        self._marker_orig_ipv6 = 0
+        self._marker_orig_ipv6: Optional[int] = None  # None = unknown
 
         # --- components (constructed in create()) ---
         self._bus: Optional[PacketBus] = None
@@ -346,6 +346,8 @@ class NetworkRuntime:
         self._forwarding.write_ipv6(1)
 
     def _restore_ipv6_forwarding(self) -> None:
+        if self._marker_orig_ipv6 is None:
+            return  # unknown original: leave kernel value untouched
         self._forwarding.write_ipv6(self._marker_orig_ipv6)
 
     def start(self) -> None:
@@ -391,7 +393,12 @@ class NetworkRuntime:
                     "runtime marker still present (live pid or other interface); refusing to start"
                 )
             ipv4 = self._forwarding.read_ipv4()
-            ipv6 = self._forwarding.read_ipv6() if self.ipv6_mitm_available else 0
+            ipv6: Optional[int] = None
+            if self.ipv6_mitm_available:
+                try:
+                    ipv6 = self._forwarding.read_ipv6()
+                except OSError:
+                    logger.warning("cannot read ipv6 forwarding; original kept unknown")
             self._marker_orig_ipv6 = ipv6
             self._state_store.save(
                 RuntimeOwnership(
@@ -409,7 +416,7 @@ class NetworkRuntime:
         if marker is None:
             return
         self._forwarding.write_ipv4(marker.original_ipv4_forward)
-        if self.ipv6_mitm_available:
+        if marker.original_ipv6_iface_forward is not None:
             self._forwarding.write_ipv6(marker.original_ipv6_iface_forward)
 
     def shutdown(self) -> None:

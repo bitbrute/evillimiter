@@ -167,3 +167,20 @@ def test_is_pid_alive_live(tmp_path):
 
 def test_schema_version_constant():
     assert SCHEMA_VERSION == 1
+
+
+def test_optional_v6_marker_round_trip(tmp_path):
+    """original_ipv6_iface_forward=None is legal: unknown v6, save/load keeps None."""
+    import dataclasses
+    store = RuntimeStateStore(path=tmp_path / "state.json", is_pid_alive=lambda p: False)
+    m = RuntimeOwnership(
+        schema_version=1, pid=42, interface="eth0",
+        original_ipv4_forward=1, original_ipv6_iface_forward=None,
+    )
+    store.save(m)
+    loaded = store.load()
+    assert loaded is not None
+    assert loaded.original_ipv6_iface_forward is None
+    # legacy int still loads
+    store.save(RuntimeOwnership(1, 42, "eth0", 1, 0))
+    assert store.load().original_ipv6_iface_forward == 0

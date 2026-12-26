@@ -158,6 +158,12 @@ def _run_janitor_flush(interface: str) -> bool:
     return True
 
 
+def _register_runtime_shutdown(cleanup_mgr, runtime) -> None:
+    """Exit path (atexit/SIGINT/finally) restores our own forwarding + marker."""
+    if cleanup_mgr is not None and runtime is not None:
+        cleanup_mgr.register_shutdown(runtime.shutdown)
+
+
 def _startup_recovery(runtime) -> bool:
     """Claim state via runtime.prepare (janitor.recover inside). Never raises."""
     try:
@@ -374,6 +380,7 @@ def run():
     try:
         IO.spacer()
         cleanup_mgr = initialize_cleanup(resolved.interface, verbose=True)
+        _register_runtime_shutdown(cleanup_mgr, runtime)
         IO.spacer()
 
         if initialize(resolved.interface):

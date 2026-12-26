@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Sequence
 
@@ -138,7 +139,7 @@ class NetworkJanitor:
                 log.warning(msg)
                 return report
 
-            if self.state_store.is_pid_alive(marker.pid):
+            if marker.pid != os.getpid() and self.state_store.is_pid_alive(marker.pid):
                 msg = (
                     f"runtime marker pid {marker.pid} is still alive on "
                     f"{self.interface}; refusing to recover"
@@ -162,11 +163,14 @@ class NetworkJanitor:
     def flush(self) -> FlushReport:
         """Explicit cleanup: remove owned and legacy artifacts.
 
-        Forwarding is restored only when a marker exists and the recorded
-        pid is not alive.  No marker → forwarding untouched with a warning.
+        Order: owned rules/sets and tc root first, then forwarding restore,
+        then marker clear.  A marker held by a live foreign pid refuses the
+        whole flush (nothing deleted).  Our own pid, or a dead pid, proceeds.
+        No marker -> forwarding untouched with a warning.
         """
         report = FlushReport()
         marker = self.state_store.load()
+        restore_marker = None
 
         if marker is not None:
             if marker.interface != self.interface:
@@ -178,10 +182,16 @@ class NetworkJanitor:
                 log.warning(msg)
                 return report
 
-            if not self.state_store.is_pid_alive(marker.pid):
-                self._restore_forwarding(marker, report)
-                self.state_store.clear()
+            if marker.pid != os.getpid() and self.state_store.is_pid_alive(marker.pid):
+                msg = (
+                    f"runtime marker pid {marker.pid} is still alive on "
+                    f"{self.interface}; refusing to flush"
+                )
+                report.warnings.append(msg)
+                log.warning(msg)
+                return report
 
+            restore_marker = marker
         else:
             report.warnings.append(
                 "no runtime marker found; forwarding state untouched"
@@ -191,6 +201,10 @@ class NetworkJanitor:
         self._remove_owned_sets(report)
         self._delete_tc_root(report, legacy_allowed=True)
         self._remove_legacy_rule_and_set(report)
+
+        if restore_marker is not None:
+            self._restore_forwarding(restore_marker, report)
+            self.state_store.clear()
 
         return report
 
@@ -209,10 +223,16 @@ class NetworkJanitor:
     def _restore_forwarding(self, marker: RuntimeOwnership, report: FlushReport) -> None:
         try:
             self._forward_writer(marker.original_ipv4_forward)
-            self._ipv6_forward_writer(marker.original_ipv6_iface_forward)
+            if marker.original_ipv6_iface_forward is None:
+                # Unknown original v6 value: never write a sentinel back.
+                report.warnings.append(
+                    "ipv6 original forwarding unknown; left kernel value untouched"
+                )
+            else:
+                self._ipv6_forward_writer(marker.original_ipv6_iface_forward)
             report.forwarding_restored = True
             log.info(
-                "restored forwarding: ipv4=%d ipv6=%d",
+                "restored forwarding: ipv4=%d ipv6=%s",
                 marker.original_ipv4_forward,
                 marker.original_ipv6_iface_forward,
             )

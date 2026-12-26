@@ -287,6 +287,7 @@ def initialize_cleanup(
     interface: str,
     verbose: bool = True,
     state_store: Optional[RuntimeStateStore] = None,
+    runner: Optional[CommandRunner] = None,
 ) -> CleanupManager:
     """Initialize and activate the global cleanup manager.
 
@@ -298,10 +299,13 @@ def initialize_cleanup(
         Enable detailed logging.
     state_store:
         Optional :class:`RuntimeStateStore` override.
+    runner:
+        Optional :class:`CommandRunner` override (tests pass a dry-run runner
+        so the atexit path never shells to real ``sudo``).
     """
     global _global_cleanup_manager
     _global_cleanup_manager = CleanupManager(
-        interface, verbose, state_store=state_store,
+        interface, verbose, runner=runner, state_store=state_store,
     )
     _global_cleanup_manager.activate()
     return _global_cleanup_manager
