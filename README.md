@@ -20,10 +20,10 @@ Monitor, analyze, block and limit bandwidth of devices on your local IPv4/IPv6 n
 
 - Linux (uses `tc`, `iptables`, `ipset`, `sysctl`, raw sockets)
 - Root privileges (`sudo`)
-- Python 3.10+
+- Python 3
 - Binaries on `PATH`: `tc`, `iptables`, `ipset`, `sysctl`
 
-Python packages (`scapy`, `netifaces`, `netaddr`, `terminaltables`, ...) are installed by `setup.py`.
+Python packages (`scapy`, `netifaces`, `netaddr`, `terminaltables`, `colorama`, `tqdm`) are installed by `setup.py`.
 
 ## Installation
 
@@ -33,7 +33,6 @@ cd evillimiter
 sudo python3 setup.py install
 ```
 
-Development install: `python3 -m venv venv && venv/bin/pip install -e .` then run with `sudo venv/bin/evillimiter`.
 
 ## Running
 
@@ -127,7 +126,7 @@ No secrets are stored in these files.
 
 ## Restrictions
 
-- IPv4 MITM and IPv6 NDP MITM require the relevant addresses on the interface; IPv6 can be disabled with `--no-ipv6`.
+- IPv6 discovery/MITM is skipped with `scan --no-ipv6`.
 - Linux only.
 
 ## Disclaimer

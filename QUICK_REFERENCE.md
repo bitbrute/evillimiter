@@ -21,7 +21,7 @@ scan --range 192.168.1.0/24
 scan --stealth                          # 15-60s jitter, no active probes
 scan --passive --duration 30            # sniff only, 30 s
 scan --no-ipv6 --max-hosts 64
-scan --json                           # machine-readable output, no progress
+scan --json                             # machine-readable output, no progress
 ```
 
 Profiles: `balanced` (default), `stealth`, `passive` (also via `--stealth`/`--passive`).
@@ -91,7 +91,7 @@ Whitelist and group definitions are always persisted; monopoly is session-only.
 ```
 group create staff
 group add staff 1,2,192.168.1.30
-group remove staff @staff
+group remove staff 2
 group list
 group delete staff
 ```
@@ -141,4 +141,4 @@ scan --json | jq '.hosts[] | {ip: .ipv4, mac: .mac}'
 hosts --json
 ```
 
-Output is a single JSON document (`schema_version: 1`). Progress is suppressed; no TTY needed.
+Output is a single JSON document (`schema_version: 1`). Progress is suppressed.
