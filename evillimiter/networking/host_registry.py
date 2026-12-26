@@ -84,6 +84,10 @@ def _host_sort_key(host: Host) -> tuple[int, int, int, str]:
     return (1, 0, 0, host.mac)
 
 
+# Default cap for new-host admission (matches scan.py MAX_CANDIDATES).
+MAX_HOSTS = 4096
+
+
 class HostRegistry:
     """Thread-safe ownership index and event source for normalized hosts.
 
@@ -91,11 +95,16 @@ class HostRegistry:
     imports controller/limiter components.
     """
 
-    def __init__(self, *, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, *, clock: Callable[[], float] = time.time,
+                 max_hosts: int = MAX_HOSTS) -> None:
         if not callable(clock):
             raise TypeError("clock must be callable")
+        if max_hosts < 1:
+            raise ValueError("max_hosts must be a positive integer")
         self._clock = clock
         self._lock = threading.RLock()
+        self._max_hosts = max_hosts
+        self._dropped_admissions = 0
         self._hosts: dict[str, Host] = {}
         self._owners: dict[tuple[int, int], str] = {}
         self._listeners: list[Subscription] = []
@@ -182,6 +191,12 @@ class HostRegistry:
                         exc_info=True,
                     )
 
+    @property
+    def dropped_admissions(self) -> int:
+        """Count of new-MAC observations refused by the admission cap."""
+        with self._lock:
+            return self._dropped_admissions
+
     # Observation --------------------------------------------------------------
 
     def observe(self, obs: HostObservation) -> HostUpdate:
@@ -197,6 +212,11 @@ class HostRegistry:
             mac = obs.mac
             host = self._hosts.get(mac)
             is_new = host is None
+            if is_new and len(self._hosts) >= self._max_hosts:
+                # I2: cap new-MAC admission at self._max_hosts; known MACs
+                # still update. Drop and count refused admissions.
+                self._dropped_admissions += 1
+                return None
             if is_new:
                 old_snapshot: tuple[HostAddress, ...] = ()
                 host = Host(

@@ -127,16 +127,3 @@ class MACAddressTracker:
         except Exception as exc:
             logger.error("[Tracker] callback error for %s: %s", host.mac, exc)
 
-
-class MACTrackingCallback:
-    """Deprecated pass-through kept only so the menu imports until Task 21.
-
-    Logs the move and does nothing else. It does not mutate Host (``Host.ip``
-    is read-only). Reconciliation belongs to the HostController.
-    """
-
-    def __init__(self, *_args, **_kwargs) -> None:
-        pass
-
-    def on_ip_change(self, host, old_ip, new_ip):
-        logger.warning("[*] MAC %s moved from %s to %s", host.mac, old_ip, new_ip)

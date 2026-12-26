@@ -608,15 +608,22 @@ def test_bus_callback_performs_no_component_calls():
         host = make_host()
         harness.controller.apply_effective(host, Direction.BOTH, BLOCK)
         callback = harness.tracker.callbacks[host.mac]
+        # Park the worker on a gate so the enqueued reconcile cannot run until
+        # the bus-thread assertion is done (deterministic, no timing race).
+        gate = threading.Event()
+        harness.controller.enqueue(lambda: gate.wait(5.0))
         harness.clear_log()
-        # The bus-thread callback must only enqueue; no component or kernel
-        # calls may run on the bus thread itself.
-        bus_thread = threading.Thread(target=callback, args=(host, "192.168.1.10", "192.168.1.99"))
-        bus_thread.start()
-        bus_thread.join(timeout=2.0)
-        assert harness.log.calls == []
-        # The enqueued reconcile runs on the worker thread and refreshes the
-        # spoofer with the new address (Task 18 E7: enqueue, not log-only).
+        try:
+            bus_thread = threading.Thread(target=callback, args=(host, "192.168.1.10", "192.168.1.99"))
+            bus_thread.start()
+            bus_thread.join(timeout=2.0)
+            # Worker is parked: any component call here would have come from
+            # the bus thread itself.
+            assert harness.log.calls == []
+        finally:
+            gate.set()
+        # Release the worker; the reconcile runs FIFO after the gate job and
+        # refreshes the spoofer with the new address (Task 18 E7).
         harness.flush()
         assert "spoofer.update_host" in harness.names()
     finally:

@@ -315,6 +315,7 @@ class NetworkRuntime:
             self._monitor,
             self._tracker,
             self._watcher,
+            clock=self._clock,  # C1: same time.time-domain clock as registry/scanner
         )
 
         # 13. Policy store + manager

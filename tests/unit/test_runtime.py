@@ -500,3 +500,53 @@ def test_unknown_v6_original_is_none_and_skips_v6_write(tmp_path):
     rt = _runtime(tmp_path, ipv6=False, state_store=store)
     rt.prepare()
     assert store.load().original_ipv6_iface_forward is None
+
+
+def test_controller_shares_runtime_clock_with_registry(tmp_path):
+    """C1: HostController must use the same injected clock as the registry,
+    otherwise tick/sweep (monotonic) compares against time.time last_seen."""
+    rt = _runtime(tmp_path)
+    assert rt.controller._clock is rt.registry._clock
+    assert rt.controller._clock is rt._clock
+    assert rt.controller._clock() == 1000.0  # _runtime injects clock=lambda: 1000.0
+
+
+def _flush_args(interface="eth0"):
+    import types
+    return types.SimpleNamespace(
+        interface=interface, gateway_ip="10.0.0.1", gateway_mac="02:00:00:00:00:01",
+        netmask="255.255.255.0", flush=True,
+    )
+
+
+def _patch_flush_env(monkeypatch, report):
+    import shutil
+    from evillimiter import evillimiter as cli
+    from evillimiter.networking import janitor as jmod, utils as nu
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(nu, "exists_interface", lambda i: True)
+    monkeypatch.setattr(nu, "get_local_ip", lambda i: "10.0.0.9")
+    monkeypatch.setattr(jmod.NetworkJanitor, "flush", lambda self: report)
+    oks = []
+    monkeypatch.setattr(cli.IO, "ok", lambda msg, *a, **k: oks.append(msg))
+    return cli, oks
+
+
+def test_flush_refusal_exits_nonzero_and_prints_no_success(monkeypatch):
+    from evillimiter.networking.janitor import FlushReport
+    report = FlushReport(warnings=[
+        "runtime marker pid 4242 is still alive on eth0; refusing to flush"])
+    cli, oks = _patch_flush_env(monkeypatch, report)
+    with pytest.raises(SystemExit) as exc:
+        cli.process_arguments(_flush_args())
+    assert exc.value.code != 0
+    assert not any("flushed" in m for m in oks)
+
+
+def test_flush_success_prints_success_and_exits_zero(monkeypatch):
+    from evillimiter.networking.janitor import FlushReport
+    report = FlushReport(warnings=["no runtime marker found; forwarding state untouched"])
+    cli, oks = _patch_flush_env(monkeypatch, report)
+    out = cli.process_arguments(_flush_args())
+    assert out is None  # flush path exits before the InitialArguments tuple
+    assert any("flushed" in m for m in oks)

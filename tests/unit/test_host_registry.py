@@ -660,3 +660,19 @@ def test_concurrent_observations_are_consistent():
     idx = registry.address_index()
     assert len(idx) == 8
     assert all(owner is host for owner in idx.values())
+
+
+def test_registry_admission_cap_drops_new_macs_keeps_known_updating():
+    """I2: observing cap+1 distinct MACs keeps len <= cap; known MACs still update."""
+    registry = HostRegistry(clock=lambda: 0.0, max_hosts=3)
+    macs = [f"02:00:00:00:00:{i:02x}" for i in range(1, 5)]
+    for i, mac in enumerate(macs[:3]):
+        assert registry.observe(HostObservation(mac, [HostAddress(4, f"192.168.1.{10 + i}")], observed_at=1.0)) is not None
+    refused = registry.observe(HostObservation(macs[3], [HostAddress(4, "192.168.1.99")], observed_at=2.0))
+    assert refused is None
+    assert len(registry.snapshot()) <= 3
+    assert registry.get_by_mac(macs[3]) is None
+    assert registry.dropped_admissions == 1
+    update = registry.observe(HostObservation(macs[0], [HostAddress(4, "192.168.1.50")], observed_at=3.0))
+    assert update is not None
+    assert HostAddress(4, "192.168.1.50") in registry.get_by_mac(macs[0]).addresses

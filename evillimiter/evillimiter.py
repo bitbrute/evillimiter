@@ -132,6 +132,8 @@ def _run_janitor_flush(interface: str) -> bool:
     """Explicit cleanup of tool-owned state via NetworkJanitor.flush.
 
     Preflight-lite first: missing binaries are reported instead of crashing.
+    Returns True only when the flush actually ran (no refusal); the caller
+    exits non-zero otherwise, so a refused flush never prints success.
     """
     import shutil
     missing = [t for t in ("tc", "iptables", "ipset") if shutil.which(t) is None]
@@ -155,7 +157,10 @@ def _run_janitor_flush(interface: str) -> bool:
     report = janitor.flush()
     for msg in getattr(report, "warnings", []):
         IO.warning(msg)
-    return True
+    # A refusal (live foreign pid or different-interface marker) is the only
+    # warning that means the flush did not happen.
+    refused = any("refusing to flush" in w for w in report.warnings)
+    return not refused
 
 
 def _register_runtime_shutdown(cleanup_mgr, runtime) -> None:
@@ -262,6 +267,9 @@ def process_arguments(args):
         IO.spacer()
         if ok:
             IO.ok("flushed network settings")
+        else:
+            IO.error("flush was refused or failed; see warnings above")
+            raise SystemExit(1)
         return
 
     return InitialArguments(
