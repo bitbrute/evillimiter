@@ -1,167 +1,297 @@
-import threading
+"""Transactional directional limiter.
 
-import evillimiter.console.shell as shell
-from .host import Host
-from evillimiter.common.globals import BIN_TC, BIN_IPTABLES
+Each host keeps independent upload (OUTGOING) and download (INCOMING) slots.
+A slot is either a block (owned ipset membership) or a limit (owned tc class +
+mark). Every mutation is one transaction: new tc shapes are added first, then
+one firewall membership batch, then old shapes are removed. Any failure rolls
+the transaction back and leaves the recorded state unchanged.
+"""
 
+from __future__ import annotations
 
-class Limiter(object):
-    class HostLimitIDs(object):
-        def __init__(self, upload_id, download_id):
-            self.upload_id = upload_id
-            self.download_id = download_id
+import dataclasses
+from collections import Counter
+from dataclasses import dataclass
+from typing import Optional, Sequence
 
-    def __init__(self, interface):
-        self.interface = interface
-        self._host_dict = {}
-        self._host_dict_lock = threading.Lock()
+from evillimiter.networking.command_runner import CommandRunner
+from evillimiter.networking.errors import PolicyApplyError, PreflightError
+from evillimiter.networking.firewall import (
+    FirewallBackend,
+    MembershipChange,
+    make_firewall_backend,
+)
+from evillimiter.networking.host import Host
+from evillimiter.networking.policy_model import (
+    Direction,
+    HostAddress,
+    LimitProfile,
+    PolicyKind,
+    PolicySpec,
+)
+from evillimiter.networking.traffic_control import TcController
+from evillimiter.networking.utils import BitRate
 
-    def limit(self, host, direction, rate):
-        """
-        Limits the uload/dload traffic of a host
-        to a specified rate
-        """
-        host_ids = self._new_host_limit_ids(host, direction)
+__all__ = ["AppliedPolicy", "HostKernelState", "Limiter", "Direction"]
 
-        if (direction & Direction.OUTGOING) == Direction.OUTGOING:
-            # add a class to the root qdisc with specified rate
-            shell.execute_suppressed('{} class add dev {} parent 1:0 classid 1:{} htb rate {r} burst {b}'.format(BIN_TC, self.interface, host_ids.upload_id, r=rate, b=rate * 1.1))
-            # add a fw filter that filters packets marked with the corresponding ID
-            shell.execute_suppressed('{} filter add dev {} parent 1:0 protocol ip prio {id} handle {id} fw flowid 1:{id}'.format(BIN_TC, self.interface, id=host_ids.upload_id))
-            # marks outgoing packets 
-            shell.execute_suppressed('{} -t mangle -A POSTROUTING -s {} -j MARK --set-mark {}'.format(BIN_IPTABLES, host.ip, host_ids.upload_id))
-        if (direction & Direction.INCOMING) == Direction.INCOMING:
-            # add a class to the root qdisc with specified rate
-            shell.execute_suppressed('{} class add dev {} parent 1:0 classid 1:{} htb rate {r} burst {b}'.format(BIN_TC, self.interface, host_ids.download_id, r=rate, b=rate * 1.1))
-            # add a fw filter that filters packets marked with the corresponding ID
-            shell.execute_suppressed('{} filter add dev {} parent 1:0 protocol ip prio {id} handle {id} fw flowid 1:{id}'.format(BIN_TC, self.interface, id=host_ids.download_id))
-            # marks incoming packets
-            shell.execute_suppressed('{} -t mangle -A PREROUTING -d {} -j MARK --set-mark {}'.format(BIN_IPTABLES, host.ip, host_ids.download_id))
-
-        host.limited = True
-
-        with self._host_dict_lock:
-            self._host_dict[host] = { 'ids': host_ids, 'rate': rate, 'direction': direction }
-
-    def block(self, host, direction):
-        host_ids = self._new_host_limit_ids(host, direction)
-
-        if (direction & Direction.OUTGOING) == Direction.OUTGOING:
-            # drops forwarded packets with matching source
-            shell.execute_suppressed('{} -t filter -A FORWARD -s {} -j DROP'.format(BIN_IPTABLES, host.ip))
-        if (direction & Direction.INCOMING) == Direction.INCOMING:
-            # drops forwarded packets with matching destination
-            shell.execute_suppressed('{} -t filter -A FORWARD -d {} -j DROP'.format(BIN_IPTABLES, host.ip))
-
-        host.blocked = True
-
-        with self._host_dict_lock:
-            self._host_dict[host] = { 'ids': host_ids, 'rate': None, 'direction': direction }
-
-    def unlimit(self, host, direction):
-        if not host.limited and not host.blocked:
-            return
-            
-        with self._host_dict_lock:
-            host_ids = self._host_dict[host]['ids']
-
-            if (direction & Direction.OUTGOING) == Direction.OUTGOING:
-                self._delete_tc_class(host_ids.upload_id)
-                self._delete_iptables_entries(host, direction, host_ids.upload_id)
-            if (direction & Direction.INCOMING) == Direction.INCOMING:
-                self._delete_tc_class(host_ids.download_id)
-                self._delete_iptables_entries(host, direction, host_ids.download_id)
-
-            del self._host_dict[host]
-
-        host.limited = False
-        host.blocked = False
-
-    def replace(self, old_host, new_host):
-        self._host_dict_lock.acquire()
-        info = self._host_dict[old_host] if old_host in self._host_dict else None
-        self._host_dict_lock.release()
-
-        if info is not None:
-            self.unlimit(old_host, Direction.BOTH)
-
-            if info['rate'] is None:
-                self.block(new_host, info['direction'])
-            else:
-                self.limit(new_host, info['direction'], info['rate'])
-
-    def _new_host_limit_ids(self, host, direction):
-        """
-        Get limit information for corresponding host
-        If not present, create new 
-        """
-        host_ids = None
-
-        self._host_dict_lock.acquire()
-        present = host in self._host_dict
-        self._host_dict_lock.release()
-
-        if present:
-                host_ids = self._host_dict[host]['ids']
-                self.unlimit(host, direction)
-        
-        return Limiter.HostLimitIDs(*self._create_ids()) if host_ids is None else host_ids
-
-    def _create_ids(self):
-        """
-        Returns unique IDs that are
-        currently not in use
-        """
-        def generate_id(*exc):
-            """
-            Generates a unique, unused ID
-            exc: IDs that will not be used (exceptions)
-            """
-            id_ = 1
-            with self._host_dict_lock:
-                while True:
-                    if id_ not in exc:
-                        v = (x for x in self._host_dict.values())
-                        ids = (x['ids'] for x in v)
-                        if id_ not in (x for y in ids for x in [y.upload_id, y.download_id]):
-                            return id_
-                    id_ += 1
-
-        id1 = generate_id()
-        return (id1, generate_id(id1))
-
-    def _delete_tc_class(self, id_):
-        """
-        Deletes the tc class and applied filters
-        for a given ID (host)
-        """
-        shell.execute_suppressed('{} filter del dev {} parent 1:0 prio {}'.format(BIN_TC, self.interface, id_))
-        shell.execute_suppressed('{} class del dev {} parent 1:0 classid 1:{}'.format(BIN_TC, self.interface, id_))
-
-    def _delete_iptables_entries(self, host, direction, id_):
-        """
-        Deletes iptables rules for a given ID (host)
-        """
-        if (direction & Direction.OUTGOING) == Direction.OUTGOING:
-            shell.execute_suppressed('{} -t mangle -D POSTROUTING -s {} -j MARK --set-mark {}'.format(BIN_IPTABLES, host.ip, id_))
-            shell.execute_suppressed('{} -t filter -D FORWARD -s {} -j DROP'.format(BIN_IPTABLES, host.ip))
-        if (direction & Direction.INCOMING) == Direction.INCOMING:
-            shell.execute_suppressed('{} -t mangle -D PREROUTING -d {} -j MARK --set-mark {}'.format(BIN_IPTABLES, host.ip, id_))
-            shell.execute_suppressed('{} -t filter -D FORWARD -d {} -j DROP'.format(BIN_IPTABLES, host.ip))
+_SINGLE = (Direction.OUTGOING, Direction.INCOMING)
 
 
-class Direction:
-    NONE = 0
-    OUTGOING = 1
-    INCOMING = 2
-    BOTH = 3
+@dataclass(frozen=True)
+class AppliedPolicy:
+    kind: PolicyKind
+    rate: Optional[BitRate]
+    profile: LimitProfile
+    addresses: frozenset[HostAddress]
+    limit_id: Optional[int]
 
-    def pretty_direction(direction):
+
+@dataclass(frozen=True)
+class HostKernelState:
+    upload: Optional[AppliedPolicy] = None
+    download: Optional[AppliedPolicy] = None
+
+    def slot(self, direction: Direction) -> Optional[AppliedPolicy]:
+        return self.upload if direction == Direction.OUTGOING else self.download
+
+    def with_slot(self, direction: Direction, policy: Optional[AppliedPolicy]) -> "HostKernelState":
         if direction == Direction.OUTGOING:
-            return 'upload'
-        elif direction == Direction.INCOMING:
-            return 'download'
-        elif direction == Direction.BOTH:
-            return 'upload / download'
+            return dataclasses.replace(self, upload=policy)
+        return dataclasses.replace(self, download=policy)
+
+    @property
+    def empty(self) -> bool:
+        return self.upload is None and self.download is None
+
+
+def _directions(direction: Direction) -> tuple[Direction, ...]:
+    try:
+        resolved = Direction(direction)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid direction: {direction!r}") from exc
+    if resolved is Direction.NONE:
+        return ()
+    return tuple(d for d in _SINGLE if resolved & d)
+
+
+def _same(a: Optional[AppliedPolicy], b: Optional[AppliedPolicy]) -> bool:
+    if a is None or b is None:
+        return a is b
+    rate_a = a.rate.rate if a.rate is not None else None
+    rate_b = b.rate.rate if b.rate is not None else None
+    return (
+        a.kind is b.kind
+        and rate_a == rate_b
+        and a.profile is b.profile
+        and a.addresses == b.addresses
+    )
+
+
+def _sorted_addresses(addresses) -> list[HostAddress]:
+    return sorted(addresses, key=lambda a: (a.family, a.address))
+
+
+class Limiter:
+    def __init__(
+        self,
+        interface: str,
+        runner=None,
+        *,
+        firewall: Optional[FirewallBackend] = None,
+        tc: Optional[TcController] = None,
+    ) -> None:
+        self.interface = interface
+        self._runner = runner if runner is not None else CommandRunner()
+        self._firewall = firewall if firewall is not None else make_firewall_backend(self._runner)
+        self._tc = tc if tc is not None else TcController(interface, self._runner)
+        self._states: dict[str, HostKernelState] = {}
+
+    # -- public API -----------------------------------------------------
+
+    def preflight(self) -> None:
+        pre = self._firewall.preflight()
+        if any(b in pre.missing for b in ("iptables", "ip6tables")):
+            raise PreflightError(f"missing required binaries: {', '.join(pre.missing)}")
+        self._firewall.ensure_rules()
+        self._tc.ensure_root()
+
+    def state(self, host: Host) -> HostKernelState:
+        return self._states.get(host.mac, HostKernelState())
+
+    def apply(self, host: Host, direction: Direction, spec: PolicySpec) -> None:
+        self.apply_many([host], direction, spec)
+
+    def apply_many(self, hosts: Sequence[Host], direction: Direction, spec: PolicySpec) -> None:
+        if not isinstance(spec, PolicySpec):
+            raise TypeError("spec must be a PolicySpec")
+        directions = _directions(direction)
+        macs = [host.mac for host in hosts]
+        duplicates = sorted({m for m in macs if macs.count(m) > 1})
+        if duplicates:
+            raise ValueError(f"duplicate host in batch: {', '.join(duplicates)}")
+        edits = []
+        for host in hosts:
+            if spec.kind is PolicyKind.NONE:
+                new = None
+            else:
+                if not host.addresses:
+                    raise ValueError(f"host {host.mac} has no addresses")
+                new = AppliedPolicy(
+                    kind=spec.kind,
+                    rate=spec.rate,
+                    profile=spec.profile,
+                    addresses=frozenset(host.addresses),
+                    limit_id=None,
+                )
+            for d in directions:
+                edits.append((host.mac, d, new))
+        self._transact(edits)
+
+    def clear(self, host: Host, direction: Direction) -> None:
+        self.apply_many([host], direction, PolicySpec.none())
+
+    def refresh_addresses(
+        self, host: Host, old: Sequence[HostAddress], new: Sequence[HostAddress]
+    ) -> None:
+        old_set = frozenset(old)
+        new_set = frozenset(new)
+        current = self.state(host)
+        edits = []
+        for d in _SINGLE:
+            slot = current.slot(d)
+            if slot is None:
+                continue
+            addresses = (slot.addresses - old_set) | new_set
+            if addresses == slot.addresses:
+                continue
+            replacement = (
+                dataclasses.replace(slot, addresses=addresses, limit_id=None) if addresses else None
+            )
+            edits.append((host.mac, d, replacement))
+        self._transact(edits)
+
+    def cleanup(self) -> None:
+        edits = [
+            (mac, d, None)
+            for mac, st in self._states.items()
+            for d in _SINGLE
+            if st.slot(d) is not None
+        ]
+        self._transact(edits)
+        self._firewall.remove_owned_rules()
+        self._firewall.destroy_owned_sets()
+        self._tc.cleanup_owned()
+
+    # -- transaction internals -----------------------------------------
+
+    def _counts(self, states: dict[str, HostKernelState]) -> Counter:
+        """Refcount per (set_name, address) over all active block slots."""
+        counts: Counter = Counter()
+        for st in states.values():
+            for d in _SINGLE:
+                slot = st.slot(d)
+                if slot is None or slot.kind is not PolicyKind.BLOCK:
+                    continue
+                for addr in slot.addresses:
+                    counts[(self._firewall.set_name(d, addr.family), addr.address)] += 1
+        return counts
+
+    def _membership_diff(self, old: Counter, new: Counter) -> list[MembershipChange]:
+        adds = sorted(set(new) - set(old))
+        dels = sorted(set(old) - set(new))
+        return [MembershipChange(s, a, True) for s, a in adds] + [
+            MembershipChange(s, a, False) for s, a in dels
+        ]
+
+    def _transact(self, edits) -> None:
+        if not edits:
+            return
+        # Pure planning: final policy per (mac, direction); only changed slots touch the kernel.
+        planned: dict[str, HostKernelState] = {}
+        changed: list[tuple[str, Direction, Optional[AppliedPolicy]]] = []
+        replaced: list[tuple[str, Direction, AppliedPolicy]] = []
+        for mac, d, new in edits:
+            current = planned.get(mac, self._states.get(mac, HostKernelState()))
+            old = current.slot(d)
+            if new is None and old is None:
+                continue
+            if new is not None and _same(old, new):
+                continue
+            if old is not None and old.kind is PolicyKind.LIMIT:
+                replaced.append((mac, d, old))
+            planned[mac] = current.with_slot(d, new)
+            changed.append((mac, d, new))
+        if not planned:
+            return
+
+        added: list[tuple[int, list[HostAddress], Direction, object, LimitProfile]] = []
+        new_states = dict(self._states)
+        changes: list[MembershipChange] = []
+        try:
+            # 1. allocate and add shapes only for changed LIMIT slots (rolled back on failure)
+            for mac, d, policy in changed:
+                if policy is None or policy.kind is not PolicyKind.LIMIT:
+                    continue
+                limit_id = self._tc.allocate_id()
+                addresses = _sorted_addresses(policy.addresses)
+                try:
+                    self._tc.add_shape(limit_id, addresses, d, policy.rate, policy.profile)
+                except Exception:
+                    self._tc.release_id(limit_id)
+                    raise
+                added.append((limit_id, addresses, d, policy.rate, policy.profile))
+                planned[mac] = planned[mac].with_slot(
+                    d, dataclasses.replace(policy, limit_id=limit_id)
+                )
+            for mac, st in planned.items():
+                new_states[mac] = st
+            new_states = {mac: st for mac, st in new_states.items() if not st.empty}
+
+            # 2. one firewall membership batch
+            changes = self._membership_diff(self._counts(self._states), self._counts(new_states))
+            if changes:
+                self._firewall.apply_membership(changes)
+        except Exception as exc:
+            undo_failures = self._unwind_shapes(added)
+            raise self._wrap("policy apply", exc, undo_failures) from exc
+
+        # 3. remove replaced shapes; a failed removal leaves kernel state unknown
+        try:
+            for mac, d, old in replaced:
+                self._tc.remove_shape(old.limit_id, _sorted_addresses(old.addresses), d, old.profile)
+        except Exception as exc:
+            undo_failures = self._unwind_shapes(added)
+            if changes:
+                inverse = [MembershipChange(c.set_name, c.address, not c.add) for c in changes]
+                try:
+                    self._firewall.apply_membership(inverse)
+                except Exception as undo_exc:
+                    undo_failures.append(f"membership revert failed: {undo_exc}")
+            detail = "; ".join(undo_failures)
+            raise PolicyApplyError(
+                f"state unknown: removing replaced limit failed: {exc}"
+                + (f"; {detail}" if detail else "")
+            ) from exc
+
+        self._states = new_states
+
+    def _unwind_shapes(self, added) -> list[str]:
+        failures: list[str] = []
+        for limit_id, addresses, d, rate, profile in reversed(added):
+            try:
+                self._tc.remove_shape(limit_id, addresses, d, profile)
+            except Exception as exc:
+                failures.append(f"could not remove limit {limit_id}: {exc}")
+                self._tc.release_id(limit_id)
+        return failures
+
+    @staticmethod
+    def _wrap(what: str, exc: Exception, undo_failures: list[str]) -> PolicyApplyError:
+        message = f"{what} failed"
+        if isinstance(exc, PolicyApplyError):
+            message = f"{what}: {exc}"
         else:
-            return '-'
+            message = f"{what} failed: {exc}"
+        if undo_failures:
+            message += "; partial rollback, state may have diverged: " + "; ".join(undo_failures)
+        return PolicyApplyError(message)

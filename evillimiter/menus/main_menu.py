@@ -1,716 +1,1107 @@
-import time
-import socket
-import curses
-import netaddr
-import threading
-import collections
-from terminaltables import SingleTable
+"""MainMenu rewritten for the new scanning/policy engine.
 
-import evillimiter.networking.utils as netutils
-from .menu import CommandMenu
-from evillimiter.networking.utils import BitRate
-from evillimiter.console.io import IO
-from evillimiter.console.chart import BarChart
+All handlers delegate to ``self.runtime`` (NetworkRuntime or a compatible
+fake).  No direct component wiring — every kernel/state mutation goes
+through the controller or policy manager.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from typing import Any, List, Optional, Sequence
+
+import netaddr
+
 from evillimiter.console.banner import get_main_banner
-from evillimiter.networking.host import Host
-from evillimiter.networking.limit import Limiter, Direction
-from evillimiter.networking.spoof import ARPSpoofer
-from evillimiter.networking.scan import HostScanner
-from evillimiter.networking.monitor import BandwidthMonitor
-from evillimiter.networking.watch import HostWatcher
+from evillimiter.console.io import IO
+from evillimiter.menus.menu import CommandMenu
+from evillimiter.networking.errors import PolicyApplyError, ScanError
+from evillimiter.networking.host import Host, NameSource
+from evillimiter.networking.host_registry import HostObservation
+from evillimiter.networking.policy_model import (
+    Direction,
+    LimitProfile,
+    PolicyKind,
+    PolicySpec,
+    parse_duration,
+    parse_quota,
+    parse_schedule,
+)
+from evillimiter.networking.scan import ScanOptions, ScanProfile
+from evillimiter.networking.utils import BitRate, ByteValue
+
+
+def _resolve_scan_profile(args) -> ScanProfile:
+    """Map CLI flags to a ScanProfile, rejecting conflicts."""
+    profile_arg = getattr(args, "profile", None)
+    stealth = getattr(args, "stealth", False)
+    passive = getattr(args, "passive", False)
+    no_ipv6 = getattr(args, "no_ipv6", False)
+
+    profiles = []
+    if profile_arg:
+        try:
+            profiles.append(ScanProfile(profile_arg.lower()))
+        except ValueError:
+            IO.error("invalid scan profile: '{}'".format(profile_arg))
+            raise ScanError("invalid scan profile: '{}'".format(profile_arg))
+    if stealth:
+        profiles.append(ScanProfile.STEALTH)
+    if passive:
+        profiles.append(ScanProfile.PASSIVE)
+
+    if len(profiles) > 1:
+        names = ", ".join(p.value for p in profiles)
+        IO.error("conflicting scan flags: {}".format(names))
+        raise ScanError("conflicting scan flags: {}".format(names))
+
+    profile = profiles[0] if profiles else ScanProfile.BALANCED
+    return profile
+
+
+def _build_scan_options(args, gateway_ip: str, include_ipv6: bool = True) -> ScanOptions:
+    """Translate CLI arguments into a ScanOptions object."""
+    iprange = getattr(args, "iprange", None)
+    duration = getattr(args, "duration", None)
+    max_hosts = getattr(args, "max_hosts", None)
+    no_background = getattr(args, "no_background", False)
+
+    if duration is not None:
+        try:
+            duration_val = float(duration)
+        except (ValueError, TypeError):
+            IO.error("invalid --duration: '{}'".format(duration))
+            raise ScanError("invalid --duration")
+        if duration_val < 0:
+            IO.error("--duration must be non-negative")
+            raise ScanError("--duration must be non-negative")
+    else:
+        duration_val = 5.0
+
+    max_hosts_val: Optional[int] = None
+    if max_hosts is not None:
+        try:
+            max_hosts_val = int(max_hosts)
+        except (ValueError, TypeError):
+            IO.error("invalid --max-hosts: '{}'".format(max_hosts))
+            raise ScanError("invalid --max-hosts")
+        if max_hosts_val <= 0:
+            IO.error("--max-hosts must be positive")
+            raise ScanError("--max-hosts must be positive")
+
+    profile = _resolve_scan_profile(args)
+    no_fingerprint = getattr(args, "no_fingerprint", False)
+    include_v6 = not getattr(args, "no_ipv6", False)
+
+    return ScanOptions(
+        iprange=iprange,
+        profile=profile,
+        fingerprint=not no_fingerprint,
+        include_ipv6=include_v6,
+        passive_duration=duration_val,
+        max_hosts=max_hosts_val if max_hosts_val else ScanOptions().max_hosts,
+        show_progress=not getattr(args, "json", False) and not getattr(args, "no_progress", False),
+        background=not no_background,
+    )
 
 
 class MainMenu(CommandMenu):
-    def __init__(self, version, interface, gateway_ip, gateway_mac, netmask):
+    """Interactive menu bound to a NetworkRuntime."""
+
+    def __init__(
+        self,
+        version: str,
+        interface: str,
+        gateway_ip: str,
+        gateway_mac: str,
+        netmask: Optional[str],
+        cleanup_mgr=None,
+        attacker_ip: Optional[str] = None,
+        runtime: Optional[Any] = None,
+    ) -> None:
         super().__init__()
-        self.prompt = '({}Main{}) >>> '.format(IO.Style.BRIGHT, IO.Style.RESET_ALL)
-        self.parser.add_subparser('clear', self._clear_handler)
+        self.prompt = "({}Main{}) >>> ".format(IO.Style.BRIGHT, IO.Style.RESET_ALL)
 
-        hosts_parser = self.parser.add_subparser('hosts', self._hosts_handler)
-        hosts_parser.add_flag('--force', 'force')
+        # --- register subparsers ---
+        self._register_scan_parser()
+        self._register_hosts_parser()
+        self._register_limit_parser()
+        self._register_block_parser()
+        self._register_free_parser()
+        self._register_add_parser()
+        self._register_monitor_parser()
+        self._register_analyze_parser()
+        self._register_watch_parser()
+        self._register_monopoly_parser()
+        self._register_whitelist_parser()
+        self._register_group_parser()
+        self._register_undo_parser()
+        self._register_audit_parser()
+        self.parser.add_subparser("clear", self._clear_handler)
+        self.parser.add_subparser("help", self._help_handler)
+        self.parser.add_subparser("?", self._help_handler)
+        self.parser.add_subparser("quit", self._quit_handler)
+        self.parser.add_subparser("exit", self._quit_handler)
 
-        scan_parser = self.parser.add_subparser('scan', self._scan_handler)
-        scan_parser.add_parameterized_flag('--range', 'iprange')
-
-        limit_parser = self.parser.add_subparser('limit', self._limit_handler)
-        limit_parser.add_parameter('id')
-        limit_parser.add_parameter('rate')
-        limit_parser.add_flag('--upload', 'upload')
-        limit_parser.add_flag('--download', 'download')
-
-        block_parser = self.parser.add_subparser('block', self._block_handler)
-        block_parser.add_parameter('id')
-        block_parser.add_flag('--upload', 'upload')
-        block_parser.add_flag('--download', 'download')
-
-        free_parser = self.parser.add_subparser('free', self._free_handler)
-        free_parser.add_parameter('id')
-
-        add_parser = self.parser.add_subparser('add', self._add_handler)
-        add_parser.add_parameter('ip')
-        add_parser.add_parameterized_flag('--mac', 'mac')
-
-        monitor_parser = self.parser.add_subparser('monitor', self._monitor_handler)
-        monitor_parser.add_parameterized_flag('--interval', 'interval')
-
-        analyze_parser = self.parser.add_subparser('analyze', self._analyze_handler)
-        analyze_parser.add_parameter('id')
-        analyze_parser.add_parameterized_flag('--duration', 'duration')
-
-        watch_parser = self.parser.add_subparser('watch', self._watch_handler)
-        watch_add_parser = watch_parser.add_subparser('add', self._watch_add_handler)
-        watch_add_parser.add_parameter('id')
-        watch_remove_parser = watch_parser.add_subparser('remove', self._watch_remove_handler)
-        watch_remove_parser.add_parameter('id')
-        watch_set_parser = watch_parser.add_subparser('set', self._watch_set_handler)
-        watch_set_parser.add_parameter('attribute')
-        watch_set_parser.add_parameter('value')
-
-        self.parser.add_subparser('help', self._help_handler)
-        self.parser.add_subparser('?', self._help_handler)
-
-        self.parser.add_subparser('quit', self._quit_handler)
-        self.parser.add_subparser('exit', self._quit_handler)
-
-        self.version = version          # application version
-        self.interface = interface      # specified IPv4 interface
-        self.gateway_ip = gateway_ip 
+        # --- store references ---
+        self.version = version
+        self.interface = interface
+        self.gateway_ip = gateway_ip
         self.gateway_mac = gateway_mac
         self.netmask = netmask
+        self.attacker_ip = attacker_ip
+        self.cleanup_mgr = cleanup_mgr
 
-        # range of IP address calculated from gateway IP and netmask
-        self.iprange = list(netaddr.IPNetwork('{}/{}'.format(self.gateway_ip, self.netmask)))
+        # Resolve or build runtime
+        if runtime is None:
+            from evillimiter.networking.runtime import NetworkRuntime
+            try:
+                runtime = NetworkRuntime.create(
+                    interface,
+                    gateway_ip,
+                    gateway_mac,
+                    attacker_ip,
+                )
+            except Exception as exc:
+                IO.error("failed to build network runtime: {}".format(exc))
+                runtime = None
+        self.runtime = runtime
 
-        self.host_scanner = HostScanner(self.interface, self.iprange)
-        self.arp_spoofer = ARPSpoofer(self.interface, self.gateway_ip, self.gateway_mac)
-        self.limiter = Limiter(self.interface)
-        self.bandwidth_monitor = BandwidthMonitor(self.interface, 1)
-        self.host_watcher = HostWatcher(self.host_scanner, self._reconnect_callback)
+        # Internal state
+        self._hosts_lock = threading.Lock()
+        self._shutdown_lock = threading.Lock()
 
-        # holds discovered hosts
-        self.hosts = []
-        self.hosts_lock = threading.Lock()
+    # ------------------------------------------------------------------
+    # Subparser registration
+    # ------------------------------------------------------------------
 
-        self._print_help_reminder()
+    def _register_scan_parser(self) -> None:
+        p = self.parser.add_subparser("scan", self._scan_handler)
+        p.add_parameterized_flag("--range", "iprange")
+        p.add_parameterized_flag("--profile", "profile")
+        p.add_flag("--stealth", "stealth")
+        p.add_flag("--passive", "passive")
+        p.add_flag("--no-fingerprint", "no_fingerprint")
+        p.add_flag("--no-ipv6", "no_ipv6")
+        p.add_parameterized_flag("--duration", "duration")
+        p.add_parameterized_flag("--max-hosts", "max_hosts")
+        p.add_flag("--no-background", "no_background")
+        p.add_flag("--json", "json")
+        p.add_flag("--no-progress", "no_progress")
 
-        # start the spoof thread
-        self.arp_spoofer.start()
-        # start the bandwidth monitor thread
-        self.bandwidth_monitor.start()
-        # start the host watch thread
-        self.host_watcher.start()
+    def _register_hosts_parser(self) -> None:
+        p = self.parser.add_subparser("hosts", self._hosts_handler)
+        p.add_flag("--force", "force")
+        p.add_flag("--json", "json")
 
-    def interrupt_handler(self, ctrl_c=True):
-        if ctrl_c:
-            IO.spacer()
+    def _register_limit_parser(self) -> None:
+        p = self.parser.add_subparser("limit", self._limit_handler)
+        p.add_parameter("id")
+        p.add_parameter("rate")
+        p.add_flag("--upload", "upload")
+        p.add_flag("--download", "download")
+        p.add_parameterized_flag("--duration", "duration")
+        p.add_flag("--persist", "persist")
+        p.add_parameterized_flag("--profile", "profile")
+        p.add_parameterized_flag("--quota", "quota")
+        p.add_parameterized_flag("--schedule", "schedule")
 
-        IO.ok('cleaning up... stand by...')
+    def _register_block_parser(self) -> None:
+        p = self.parser.add_subparser("block", self._block_handler)
+        p.add_parameter("id")
+        p.add_flag("--upload", "upload")
+        p.add_flag("--download", "download")
+        p.add_parameterized_flag("--duration", "duration")
+        p.add_flag("--persist", "persist")
+        p.add_parameterized_flag("--schedule", "schedule")
 
-        self.arp_spoofer.stop()
-        self.bandwidth_monitor.stop()
+    def _register_free_parser(self) -> None:
+        p = self.parser.add_subparser("free", self._free_handler)
+        p.add_parameter("id")
+        p.add_flag("--upload", "upload")
+        p.add_flag("--download", "download")
 
-        for host in self.hosts:
-            self._free_host(host)
+    def _register_add_parser(self) -> None:
+        p = self.parser.add_subparser("add", self._add_handler)
+        p.add_parameter("ip")
+        p.add_parameterized_flag("--mac", "mac")
+        p.add_parameterized_flag("--name", "name")
 
-    def _scan_handler(self, args):
+    def _register_monitor_parser(self) -> None:
+        p = self.parser.add_subparser("monitor", self._monitor_handler)
+        p.add_parameterized_flag("--interval", "interval")
+
+    def _register_analyze_parser(self) -> None:
+        p = self.parser.add_subparser("analyze", self._analyze_handler)
+        p.add_parameter("id")
+        p.add_parameterized_flag("--duration", "duration")
+
+    def _register_watch_parser(self) -> None:
+        watch = self.parser.add_subparser("watch", self._watch_handler)
+        watch_add = watch.add_subparser("add", self._watch_add_handler)
+        watch_add.add_parameter("id")
+        watch_remove = watch.add_subparser("remove", self._watch_remove_handler)
+        watch_remove.add_parameter("id")
+
+    def _register_monopoly_parser(self) -> None:
+        p = self.parser.add_subparser("monopoly", self._monopoly_handler)
+        p.add_parameter("state")
+        p.add_parameterized_flag("--exclude", "exclude")
+
+    def _register_whitelist_parser(self) -> None:
+        p = self.parser.add_subparser("whitelist", self._whitelist_handler)
+        wl_add = p.add_subparser("add", self._whitelist_add_handler)
+        wl_add.add_parameter("target")
+        wl_remove = p.add_subparser("remove", self._whitelist_remove_handler)
+        wl_remove.add_parameter("target")
+        wl_list = p.add_subparser("list", self._whitelist_list_handler)
+
+    def _register_group_parser(self) -> None:
+        p = self.parser.add_subparser("group", self._group_handler)
+        g_create = p.add_subparser("create", self._group_create_handler)
+        g_create.add_parameter("name")
+        g_delete = p.add_subparser("delete", self._group_delete_handler)
+        g_delete.add_parameter("name")
+        g_add = p.add_subparser("add", self._group_add_handler)
+        g_add.add_parameter("name")
+        g_add.add_parameter("ids")
+        g_remove = p.add_subparser("remove", self._group_remove_handler)
+        g_remove.add_parameter("name")
+        g_remove.add_parameter("ids")
+        g_list = p.add_subparser("list", self._group_list_handler)
+
+    def _register_undo_parser(self) -> None:
+        self.parser.add_subparser("undo", self._undo_handler)
+
+    def _register_audit_parser(self) -> None:
+        p = self.parser.add_subparser("audit", self._audit_handler)
+        p.add_parameterized_flag("--limit", "limit")
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _registry_snapshot(self) -> List[Host]:
+        """Return current registry hosts sorted by address."""
+        rt = self.runtime
+        hosts = list(rt.registry.snapshot())
+        return sorted(hosts, key=lambda h: (h.ip or "", h.mac))
+
+    def _resolve_targets(self, ids_string: str) -> Sequence[Host]:
+        """Resolve an ID string (comma-separated) to a list of Hosts.
+
+        Supports: numeric ID, IP, MAC, @group, "all".
         """
-        Handles 'scan' command-line argument
-        (Re)scans for hosts on the network
-        """
-        if args.iprange:
-            iprange = self._parse_iprange(args.iprange)
-            if iprange is None:
-                IO.error('invalid ip range.')
-                return
-        else:
-            iprange = None
+        if ids_string == "all":
+            return self._registry_snapshot()
 
-        with self.hosts_lock:
-            for host in self.hosts:
-                self._free_host(host)
-            
-        IO.spacer()
-        hosts = self.host_scanner.scan(iprange)
+        ids = ids_string.split(",")
+        found: List[Host] = []
+        snapshot = self._registry_snapshot()
 
-        self.hosts_lock.acquire()
-        self.hosts = hosts
-        self.hosts_lock.release()
+        for id_ in ids:
+            id_ = id_.strip()
+            if not id_:
+                continue
+            if id_ == "all":
+                found.extend(snapshot)
+                continue
+            # Group
+            if id_.startswith("@"):
+                group_name = id_[1:]
+                try:
+                    expanded = self.runtime.policy_manager.expand_targets(
+                        [id_], snapshot
+                    )
+                    found.extend(expanded)
+                except Exception:
+                    IO.error("unknown group: {}".format(group_name))
+                    return []
+                continue
+            # Numeric ID
+            if id_.isdigit():
+                idx = int(id_)
+                if idx >= len(snapshot):
+                    IO.error("no host with id {}".format(idx))
+                    return []
+                found.append(snapshot[idx])
+                continue
+            # IP or MAC
+            if netaddr.valid_ipv4(id_) or netaddr.valid_ipv6(id_):
+                match = [
+                    h for h in snapshot
+                    if h.ip == id_ or any(a.address == id_ for a in h.addresses)
+                ]
+                if not match:
+                    IO.error("no host matching {}".format(id_))
+                    return []
+                found.extend(match)
+                continue
+            import re
+            mac_re = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
+            if mac_re.match(id_):
+                match = [h for h in snapshot if h.mac == id_.lower()]
+                if not match:
+                    IO.error("no host matching {}".format(id_))
+                    return []
+                found.extend(match)
+                continue
+            IO.error("invalid identifier: '{}'".format(id_))
+            return []
+        return found
 
-        IO.ok('{}{}{} hosts discovered.'.format(IO.Fore.LIGHTYELLOW_EX, len(hosts), IO.Style.RESET_ALL))
-        IO.spacer()
+    def _direction_from_args(self, args) -> Direction:
+        direction = Direction.NONE
+        if getattr(args, "upload", False):
+            direction |= Direction.OUTGOING
+        if getattr(args, "download", False):
+            direction |= Direction.INCOMING
+        if direction == Direction.NONE:
+            direction = Direction.BOTH
+        return direction
 
-    def _hosts_handler(self, args):
-        """
-        Handles 'hosts' command-line argument
-        Displays discovered hosts
-        """
-        table_data = [[
-            '{}ID{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
-            '{}IP address{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
-            '{}MAC address{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
-            '{}Hostname{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
-            '{}Status{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL)
-        ]]
-        
-        with self.hosts_lock:
-            for host in self.hosts:
-                table_data.append([
-                    '{}{}{}'.format(IO.Fore.LIGHTYELLOW_EX, self._get_host_id(host, lock=False), IO.Style.RESET_ALL),
-                    host.ip,
-                    host.mac,
-                    host.name,
-                    host.pretty_status()
-                ])
+    def _build_spec(
+        self,
+        kind: PolicyKind,
+        rate: Optional[str] = None,
+        profile: Optional[str] = None,
+        duration: Optional[str] = None,
+        quota: Optional[str] = None,
+        schedule: Optional[str] = None,
+    ) -> PolicySpec:
+        """Build a PolicySpec from CLI argument strings."""
+        spec_kind = kind
+        spec_rate = None
+        spec_profile = LimitProfile.SHAPE
+        expires_at = None
+        quota_bytes = None
+        schedule_win = None
 
-        table = SingleTable(table_data, 'Hosts')
+        if rate is not None:
+            try:
+                spec_rate = BitRate.from_rate_string(rate)
+            except Exception:
+                IO.error("invalid rate: '{}'".format(rate))
+                raise ScanError("invalid rate")
 
-        if not args.force and not table.ok:
-            IO.error('table does not fit terminal. resize or decrease font size. you can also force the display (--force).')
+        if profile is not None:
+            try:
+                spec_profile = LimitProfile(profile.lower())
+            except ValueError:
+                IO.error("invalid limit profile: '{}'".format(profile))
+                raise ScanError("invalid limit profile")
+
+        if duration is not None:
+            try:
+                expires_at = parse_duration(duration, now=time.time())
+            except ValueError as exc:
+                IO.error("invalid --duration: {}".format(exc))
+                raise ScanError(str(exc))
+
+        if quota is not None:
+            try:
+                quota_bytes = parse_quota(quota)
+            except ValueError as exc:
+                IO.error("invalid --quota: {}".format(exc))
+                raise ScanError(str(exc))
+
+        if schedule is not None:
+            try:
+                schedule_win = parse_schedule(schedule)
+            except ValueError as exc:
+                IO.error("invalid --schedule: {}".format(exc))
+                raise ScanError(str(exc))
+
+        return PolicySpec(
+            kind=spec_kind,
+            rate=spec_rate if spec_kind is PolicyKind.LIMIT else None,
+            profile=spec_profile if spec_kind is PolicyKind.LIMIT else LimitProfile.SHAPE,
+            expires_at=expires_at,
+            quota_bytes=quota_bytes,
+            schedule=schedule_win,
+        )
+
+    # ------------------------------------------------------------------
+    # Command handlers
+    # ------------------------------------------------------------------
+
+    def _scan_handler(self, args) -> None:
+        """Run a scan and merge results into the registry."""
+        rt = self.runtime
+        if rt is None:
+            IO.error("network runtime unavailable")
             return
 
+        try:
+            options = _build_scan_options(args, self.gateway_ip)
+        except ScanError:
+            return
+
+        try:
+            result = rt.scanner.scan(options)
+        except ScanError as exc:
+            IO.error("scan failed: {}".format(exc))
+            return
+        except Exception as exc:
+            IO.error("scan error: {}".format(exc))
+            return
+
+        # Merge discovered hosts into the registry (does NOT free existing hosts)
+        for host in result.hosts:
+            if host.ip == self.gateway_ip:
+                continue
+            obs = HostObservation(
+                mac=host.mac,
+                addresses=tuple(host.addresses),
+                name=host.name,
+                name_source=host.name_source,
+                vendor=host.vendor,
+                observed_at=host.last_seen,
+            )
+            rt.registry.observe(obs)
+
+        if getattr(args, "json", False):
+            data = {
+                "hosts": [h.to_public_dict() for h in result.hosts],
+                "stats": {
+                    "answered": result.stats.answered,
+                    "cancelled": result.stats.cancelled,
+                    "truncated": result.stats.truncated,
+                    "duration_seconds": round(result.stats.duration_seconds, 3),
+                    "ipv6_skipped_reason": result.stats.ipv6_skipped_reason,
+                },
+                "schema_version": 1,
+            }
+            IO.print(json.dumps(data))
+        else:
+            IO.ok(
+                "{}{}{} hosts discovered ({} answered).".format(
+                    IO.Fore.LIGHTYELLOW_EX,
+                    len(result.hosts),
+                    IO.Style.RESET_ALL,
+                    result.stats.answered,
+                )
+            )
+
+    def _hosts_handler(self, args) -> None:
+        """List current registry hosts with policy state."""
+        hosts = self._registry_snapshot()
+
+        if getattr(args, "json", False):
+            data = []
+            for idx, h in enumerate(hosts):
+                upload_spec = h.policy_for(Direction.OUTGOING)
+                download_spec = h.policy_for(Direction.INCOMING)
+                data.append({
+                    "id": idx,
+                    "ipv4": [a.address for a in h.ipv4_addresses],
+                    "ipv6": [a.address for a in h.ipv6_addresses],
+                    "mac": h.mac,
+                    "name": h.name,
+                    "name_source": h.name_source.value if h.name_source else None,
+                    "vendor": h.vendor,
+                    "randomized": h.randomized_mac,
+                    "state": h.state.value,
+                    "upload_policy": upload_spec.kind.value,
+                    "download_policy": download_spec.kind.value,
+                })
+            IO.print(json.dumps(data))
+            return
+
+        # Table display
+        rows = [[
+            "{}ID{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}IP{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}IPv6{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}MAC{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}Name (source){}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}Vendor{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}Randomized{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}State{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}Policy (up/dn){}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+        ]]
+        for idx, h in enumerate(hosts):
+            name_str = "{} ({})".format(
+                h.name or "-",
+                h.name_source.value if h.name_source else "-",
+            )
+            up_spec = h.policy_for(Direction.OUTGOING)
+            dn_spec = h.policy_for(Direction.INCOMING)
+            policy_str = "{}/{}".format(up_spec.kind.value, dn_spec.kind.value)
+            rows.append([
+                str(idx),
+                h.ip or "-",
+                ", ".join(a.address for a in h.ipv6_addresses) or "-",
+                h.mac,
+                name_str,
+                h.vendor or "-",
+                str(h.randomized_mac).lower(),
+                h.state.value,
+                policy_str,
+            ])
+
+        from terminaltables import SingleTable
+        table = SingleTable(rows, "Hosts")
+        if not getattr(args, "force", False) and not table.ok:
+            IO.error(
+                "table too wide; use --force to override."
+            )
+            return
         IO.spacer()
         IO.print(table.table)
         IO.spacer()
 
-    def _limit_handler(self, args):
-        """
-        Handles 'limit' command-line argument
-        Limits bandwith of host to specified rate
-        """
-        hosts = self._get_hosts_by_ids(args.id)
-        if hosts is None or len(hosts) == 0:
+    def _limit_handler(self, args) -> None:
+        """Apply a limit policy to the target host(s)."""
+        targets = self._resolve_targets(args.id)
+        if not targets:
+            return
+        direction = self._direction_from_args(args)
+
+        try:
+            spec = self._build_spec(
+                kind=PolicyKind.LIMIT,
+                rate=args.rate,
+                profile=getattr(args, "profile", None),
+                duration=getattr(args, "duration", None),
+                quota=getattr(args, "quota", None),
+                schedule=getattr(args, "schedule", None),
+            )
+        except ScanError:
             return
 
         try:
-            rate = BitRate.from_rate_string(args.rate)
-        except Exception:
-            IO.error('limit rate is invalid.')
+            self.runtime.policy_manager.apply_command(
+                targets, direction, spec, persist=getattr(args, "persist", False),
+            )
+        except PolicyApplyError as exc:
+            IO.error("limit failed: {}".format(exc))
             return
 
-        direction = self._parse_direction_args(args)
+        IO.ok(
+            "limited {} host(s) to {} ({})".format(
+                len(targets),
+                args.rate,
+                direction.pretty_direction(),
+            )
+        )
 
-        for host in hosts:
-            self.arp_spoofer.add(host)
-            self.limiter.limit(host, direction, rate)
-            self.bandwidth_monitor.add(host)
+    def _block_handler(self, args) -> None:
+        """Block internet access for the target host(s)."""
+        targets = self._resolve_targets(args.id)
+        if not targets:
+            return
+        direction = self._direction_from_args(args)
 
-            IO.ok('{}{}{r} {} {}limited{r} to {}.'.format(IO.Fore.LIGHTYELLOW_EX, host.ip, Direction.pretty_direction(direction), IO.Fore.LIGHTRED_EX, rate, r=IO.Style.RESET_ALL))
+        try:
+            spec = self._build_spec(
+                kind=PolicyKind.BLOCK,
+                duration=getattr(args, "duration", None),
+                schedule=getattr(args, "schedule", None),
+            )
+        except ScanError:
+            return
 
-    def _block_handler(self, args):
-        """
-        Handles 'block' command-line argument
-        Blocks internet communication for host
-        """
-        hosts = self._get_hosts_by_ids(args.id)
-        direction = self._parse_direction_args(args)
+        try:
+            self.runtime.policy_manager.apply_command(
+                targets, direction, spec, persist=getattr(args, "persist", False),
+            )
+        except PolicyApplyError as exc:
+            IO.error("block failed: {}".format(exc))
+            return
 
-        if hosts is not None and len(hosts) > 0:
-            for host in hosts:
-                if not host.spoofed:
-                    self.arp_spoofer.add(host)
+        IO.ok(
+            "blocked {} host(s) ({})".format(
+                len(targets),
+                direction.pretty_direction(),
+            )
+        )
 
-                self.limiter.block(host, direction)
-                self.bandwidth_monitor.add(host)
-                IO.ok('{}{}{r} {} {}blocked{r}.'.format(IO.Fore.LIGHTYELLOW_EX, host.ip, Direction.pretty_direction(direction), IO.Fore.RED, r=IO.Style.RESET_ALL))
+    def _free_handler(self, args) -> None:
+        """Remove policy from the target host(s)."""
+        targets = self._resolve_targets(args.id)
+        if not targets:
+            return
+        direction = self._direction_from_args(args)
 
-    def _free_handler(self, args):
-        """
-        Handles 'free' command-line argument
-        Frees the host from all limitations
-        """
-        hosts = self._get_hosts_by_ids(args.id)
-        if hosts is not None and len(hosts) > 0:
-            for host in hosts:
-                self._free_host(host)
+        try:
+            self.runtime.policy_manager.clear_command(targets, direction)
+        except PolicyApplyError as exc:
+            IO.error("free failed: {}".format(exc))
+            return
 
-    def _add_handler(self, args):
-        """
-        Handles 'add' command-line argument
-        Adds custom host to host list
-        """
+        IO.ok("freed {} host(s)".format(len(targets)))
+
+    def _add_handler(self, args) -> None:
+        """Manually add a host to the registry."""
+        import ipaddress
+        import re
+
         ip = args.ip
-        if not netutils.validate_ip_address(ip):
-            IO.error('invalid ip address.')
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError:
+            IO.error("invalid IP address: '{}'".format(ip))
             return
 
-        if args.mac:
-            mac = args.mac
-            if not netutils.validate_mac_address(mac):
-                IO.error('invalid mac address.')
+        mac = getattr(args, "mac", None)
+        if mac is None:
+            from evillimiter.networking.utils import get_mac_by_ip
+            mac = get_mac_by_ip(self.interface, ip)
+            if mac is None:
+                IO.error(
+                    "unable to resolve MAC for {}; specify with --mac".format(ip)
+                )
                 return
         else:
-            mac = netutils.get_mac_by_ip(self.interface, ip)
-            if mac is None:
-                IO.error('unable to resolve mac address. specify manually (--mac).')
+            mac_re = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
+            if not mac_re.match(mac):
+                IO.error("invalid MAC address: '{}'".format(mac))
                 return
 
-        name = None
-        try:
-            host_info = socket.gethostbyaddr(ip)
-            name = None if host_info is None else host_info[0]
-        except socket.herror:
-            pass
+        name = getattr(args, "name", None)
+        name_source = NameSource.MANUAL if name else None
 
-        host = Host(ip, mac, name)
+        from evillimiter.networking.policy_model import HostAddress
+        obs = HostObservation(
+            mac=mac.lower(),
+            addresses=(HostAddress(4, ip),),
+            name=name,
+            name_source=name_source,
+        )
+        self.runtime.registry.observe(obs)
+        IO.ok("host {} ({}) added{}".format(ip, mac, " as '{}'".format(name) if name else ""))
 
-        with self.hosts_lock:
-            if host in self.hosts:
-                IO.error('host does already exist.')
+    def _monitor_handler(self, args) -> None:
+        """Display bandwidth for currently monitored hosts (uses snapshot, no reset)."""
+        interval_str = getattr(args, "interval", None)
+        interval = 0.5
+        if interval_str is not None:
+            try:
+                interval = float(interval_str) / 1000.0  # ms → s
+            except (ValueError, TypeError):
+                IO.error("invalid --interval: '{}'".format(interval_str))
                 return
-
-            self.hosts.append(host) 
-
-        IO.ok('host added.')
-
-    def _monitor_handler(self, args):
-        """
-        Handles 'monitor' command-line argument
-        Monitors hosts bandwidth usage
-        """
-        def get_bandwidth_results():
-            with self.hosts_lock:
-                return [x for x in [(y, self.bandwidth_monitor.get(y)) for y in self.hosts] if x[1] is not None]
-
-        def display(stdscr, interval):
-            host_results = get_bandwidth_results()
-            hname_max_len = max([len(x[0].name) for x in host_results])
-
-            header_off = [
-                ('ID', 5), ('IP address', 18), ('Hostname', hname_max_len + 2),
-                ('Current (per s)', 20), ('Total', 16), ('Packets', 0)
-            ]
-
-            y_rst = 1
-            x_rst = 2
-
-            while True:
-                y_off = y_rst
-                x_off = x_rst
-
-                stdscr.clear()
-
-                for header in header_off:
-                    stdscr.addstr(y_off, x_off, header[0])
-                    x_off += header[1]
-
-                y_off += 2
-                x_off = x_rst
-
-                for host, result in host_results:
-                    result_data = [
-                        str(self._get_host_id(host)),
-                        host.ip,
-                        host.name,
-                        '{}↑ {}↓'.format(result.upload_rate, result.download_rate),
-                        '{}↑ {}↓'.format(result.upload_total_size, result.download_total_size),
-                        '{}↑ {}↓'.format(result.upload_total_count, result.download_total_count)
-                    ]
-
-                    for j, string in enumerate(result_data):
-                        stdscr.addstr(y_off, x_off, string)
-                        x_off += header_off[j][1]
-
-                    y_off += 1
-                    x_off = x_rst
-
-                y_off += 2
-                stdscr.addstr(y_off, x_off, 'press \'ctrl+c\' to exit.')
-
-                try:
-                    stdscr.refresh()
-                    time.sleep(interval)
-                    host_results = get_bandwidth_results()
-                except KeyboardInterrupt:
-                    return
-                    
-
-        interval = 0.5  # in s
-        if args.interval:
-            if not args.interval.isdigit():
-                IO.error('invalid interval.')
+            if interval <= 0:
+                IO.error("--interval must be positive (ms)")
                 return
-
-            interval = int(args.interval) / 1000    # from ms to s
-
-        if len(get_bandwidth_results()) == 0:
-            IO.error('no hosts to be monitored.')
-            return
 
         try:
-            curses.wrapper(display, interval)
-        except curses.error:
-            IO.error('monitor error occurred. maybe terminal too small?')
+            from evillimiter.networking.monitor_ui import run_monitor_ui
+            run_monitor_ui(self.runtime, interval)
+        except ImportError:
+            # Fallback: print a one-shot snapshot
+            self._monitor_fallback(interval)
+        except Exception as exc:
+            IO.error("monitor error: {}".format(exc))
 
-    def _analyze_handler(self, args):
-        hosts = self._get_hosts_by_ids(args.id)
-        if hosts is None or len(hosts) == 0:
-            IO.error('no hosts to be analyzed.')
+    def _monitor_fallback(self, interval: float) -> None:
+        """Print a one-shot bandwidth snapshot when curses is unavailable."""
+        import time as _time
+        from terminaltables import SingleTable
+        hosts = self._registry_snapshot()
+        rows = [[
+            "{}ID{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}IP{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}Current (↑/↓){}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}Total (↑/↓){}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+        ]]
+        for idx, h in enumerate(hosts):
+            snap = self.runtime.monitor.snapshot(h)
+            if snap is None:
+                continue
+            rows.append([
+                str(idx),
+                h.ip or "-",
+                "↑ {} / ↓ {}".format(snap.upload_rate, snap.download_rate),
+                "↑ {} / ↓ {}".format(snap.upload_total, snap.download_total),
+            ])
+        table = SingleTable(rows, "Bandwidth")
+        IO.print(table.table)
+
+    def _analyze_handler(self, args) -> None:
+        """Analyze bandwidth usage of target hosts over a duration."""
+        targets = self._resolve_targets(args.id)
+        if not targets:
+            IO.error("no hosts to analyze")
             return
-        
-        duration = 30 # in s
-        if args.duration:
-            if not args.duration.isdigit():
-                IO.error('invalid duration.')
-                return
 
-            duration = int(args.duration)
+        duration_str = getattr(args, "duration", "30")
+        try:
+            duration = int(duration_str)
+        except (ValueError, TypeError):
+            IO.error("invalid --duration: '{}'".format(duration_str))
+            return
+        if duration <= 0:
+            IO.error("--duration must be positive")
+            return
 
-        hosts_to_be_freed = set()
-        host_values = {}
+        # Register targets so the monitor tracks them. The controller owns the
+        # tracker subscription (reconcile path, Task 18 E7) for monitored
+        # hosts, so no menu-local tracker callback is registered here.
+        for h in targets:
+            self.runtime.monitor.add(h)
 
-        for host in hosts:
-            if not host.spoofed:
-                hosts_to_be_freed.add(host)
-
-            self.arp_spoofer.add(host)
-            self.bandwidth_monitor.add(host)
-
-            host_result = self.bandwidth_monitor.get(host)
-            host_values[host] = {}
-            host_values[host]['prev'] = (host_result.upload_total_size, host_result.download_total_size)
-
-        IO.ok('analyzing traffic for {}s.'.format(duration))
+        prev = {h: self.runtime.monitor.snapshot(h) for h in targets}
+        IO.ok("analyzing {} host(s) for {}s...".format(len(targets), duration))
         time.sleep(duration)
 
-        error_occurred = False
-        for host in hosts:
-            host_result = self.bandwidth_monitor.get(host)
-
-            if host_result is None:
-                # host reconnected during analysis
-                IO.error('host reconnected during analysis.')
-                error_occurred = True
-            else:
-                host_values[host]['current'] = (host_result.upload_total_size, host_result.download_total_size)
-
-        IO.ok('cleaning up...')
-        for host in hosts_to_be_freed:
-            self._free_host(host)
-
-        if error_occurred:
-            return
-
+        from evillimiter.console.chart import BarChart
         upload_chart = BarChart(max_bar_length=29)
         download_chart = BarChart(max_bar_length=29)
 
-        for host in hosts:
-            upload_value = host_values[host]['current'][0] - host_values[host]['prev'][0]
-            download_value = host_values[host]['current'][1] - host_values[host]['prev'][1]
+        for idx, h in enumerate(targets):
+            cur = self.runtime.monitor.snapshot(h)
+            prev_snap = prev[h]
+            if cur is None or prev_snap is None:
+                continue
+            up_delta = max(0, cur.upload_total - prev_snap.upload_total)
+            dn_delta = max(0, cur.download_total - prev_snap.download_total)
+            label = "{} ({})".format(idx, h.ip or h.mac)
+            upload_chart.add_value(up_delta, label, up_delta)
+            download_chart.add_value(dn_delta, label, dn_delta)
 
-            prefix = '{}{}{} ({}, {})'.format(
-                IO.Fore.LIGHTYELLOW_EX, self._get_host_id(host), IO.Style.RESET_ALL,
-                host.ip,
-                host.name
-            )
-            
-            upload_chart.add_value(upload_value.value, prefix, upload_value)
-            download_chart.add_value(download_value.value, prefix, download_value)
+        # Cleanup: remove from monitor. Tracker subscription is owned by the
+        # controller, so only monitor removal is needed here.
+        for h in targets:
+            self.runtime.monitor.remove(h)
 
-        upload_table = SingleTable([[upload_chart.get()]], 'Upload')
-        download_table = SingleTable([[download_chart.get()]], 'Download')
-
-        upload_table.inner_heading_row_border = False
-        download_table.inner_heading_row_border = False
-
+        from terminaltables import SingleTable
+        up_table = SingleTable([[upload_chart.get()]], "Upload (delta)")
+        dn_table = SingleTable([[download_chart.get()]], "Download (delta)")
+        up_table.inner_heading_row_border = False
+        dn_table.inner_heading_row_border = False
         IO.spacer()
-        IO.print(upload_table.table)
-        IO.print(download_table.table)
+        IO.print(up_table.table)
+        IO.print(dn_table.table)
         IO.spacer()
 
-    def _watch_handler(self, args):
-        if len(args) == 0:
-            watch_table_data = [[
-                '{}ID{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
-                '{}IP address{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
-                '{}MAC address{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL)
-            ]]
+    def _watch_handler(self, args) -> None:
+        """Show current watchlist state."""
+        from terminaltables import SingleTable
+        watcher = self.runtime.watcher
+        watched = list(watcher._watched.keys()) if hasattr(watcher, "_watched") else []
 
-            set_table_data = [[
-                '{}Attribute{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
-                '{}Value{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL)
-            ]]
+        rows = [[
+            "{}MAC{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}State{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+        ]]
+        for mac in watched:
+            rows.append([mac, "watched"])
 
-            hist_table_data = [[
-                '{}ID{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
-                '{}Old IP address{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
-                '{}New IP address{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
-                '{}Time{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL)
-            ]]
+        table = SingleTable(rows, "Watchlist")
+        IO.spacer()
+        IO.print(table.table)
+        IO.spacer()
 
-            iprange = self.host_watcher.iprange
-            interval = self.host_watcher.interval
+    def _watch_add_handler(self, args) -> None:
+        targets = self._resolve_targets(args.id)
+        if not targets:
+            return
+        for h in targets:
+            self.runtime.watcher.add(h)
+        IO.ok("added {} host(s) to watchlist".format(len(targets)))
 
-            set_table_data.append([
-                '{}range{}'.format(IO.Fore.LIGHTYELLOW_EX, IO.Style.RESET_ALL),
-                '{} addresses'.format(len(iprange)) if iprange is not None else 'default'
-            ])
+    def _watch_remove_handler(self, args) -> None:
+        targets = self._resolve_targets(args.id)
+        if not targets:
+            return
+        for h in targets:
+            self.runtime.watcher.remove(h)
+        IO.ok("removed {} host(s) from watchlist".format(len(targets)))
 
-            set_table_data.append([
-                '{}interval{}'.format(IO.Fore.LIGHTYELLOW_EX, IO.Style.RESET_ALL),
-                '{}s'.format(interval)
-            ])
-
-            for host in self.host_watcher.hosts:
-                watch_table_data.append([
-                    '{}{}{}'.format(IO.Fore.LIGHTYELLOW_EX, self._get_host_id(host), IO.Style.RESET_ALL),
-                    host.ip,
-                    host.mac
-                ])
-
-            for recon in self.host_watcher.log_list:
-                hist_table_data.append([
-                    recon['old'].mac,
-                    recon['old'].ip,
-                    recon['new'].ip,
-                    recon['time']
-                ])
-
-            watch_table = SingleTable(watch_table_data, "Watchlist")
-            set_table = SingleTable(set_table_data, "Settings")
-            hist_table = SingleTable(hist_table_data, 'Reconnection History')
-
-            IO.spacer()
-            IO.print(watch_table.table)
-            IO.spacer()
-            IO.print(set_table.table)
-            IO.spacer()
-            IO.print(hist_table.table)
-            IO.spacer()
-
-    def _watch_add_handler(self, args):
-        """
-        Handles 'watch add' command-line argument
-        Adds host to the reconnection watch list
-        """
-        hosts = self._get_hosts_by_ids(args.id)
-        if hosts is None or len(hosts) == 0:
+    def _monopoly_handler(self, args) -> None:
+        state = args.state.lower()
+        if state not in ("on", "off"):
+            IO.error('invalid state. use "on" or "off".')
             return
 
-        for host in hosts:
-            self.host_watcher.add(host)
+        excludes: Sequence[str] = ()
+        if state == "on" and getattr(args, "exclude", None):
+            excl_hosts = self._resolve_targets(args.exclude)
+            if excl_hosts:
+                excludes = tuple(h.mac for h in excl_hosts)
 
-    def _watch_remove_handler(self, args):
-        """
-        Handles 'watch remove' command-line argument
-        Removes host from the reconnection watch list
-        """
-        hosts = self._get_hosts_by_ids(args.id)
-        if hosts is None or len(hosts) == 0:
-            return
+        self.runtime.policy_manager.set_monopoly(state == "on", excludes)
+        IO.ok("monopoly {}{}".format(state, " (excl: {})".format(len(excludes)) if excludes else ""))
 
-        for host in hosts:
-            self.host_watcher.remove(host)
+    def _whitelist_handler(self, args) -> None:
+        pass  # subparser handles
 
-    def _watch_set_handler(self, args):
-        """
-        Handles 'watch set' command-line argument
-        Modifies settings of the reconnection reconnection watcher
-        """
-        if args.attribute.lower() in ('range', 'iprange', 'ip_range'):
-            iprange = self._parse_iprange(args.value)
-            if iprange is not None:
-                self.host_watcher.iprange = iprange
-            else:
-                IO.error('invalid ip range.')
-        elif args.attribute.lower() in ('interval'):
-            if args.value.isdigit():
-                self.host_watcher.interval = int(args.value)
-            else:
-                IO.error('invalid interval.')
+    def _whitelist_add_handler(self, args) -> None:
+        import ipaddress, re
+        target = args.target
+        mac_re = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
+        if mac_re.match(target):
+            entry = self._make_whitelist_entry("mac", target.lower())
         else:
-            IO.error('{}{}{} is an invalid settings attribute.'.format(IO.Fore.LIGHTYELLOW_EX, args.attribute, IO.Style.RESET_ALL))
-
-    def _reconnect_callback(self, old_host, new_host):
-        """
-        Callback that is called when a watched host reconnects
-        Method will run in a separate thread
-        """
-        with self.hosts_lock:
-            if old_host in self.hosts:
-                self.hosts[self.hosts.index(old_host)] = new_host
-            else:
+            try:
+                ipaddress.ip_address(target)
+                entry = self._make_whitelist_entry("ip", target)
+            except ValueError:
+                IO.error("invalid whitelist target: '{}'".format(target))
                 return
+        self.runtime.policy_manager.whitelist_add(entry)
+        IO.ok("whitelist added: {}".format(target))
 
-        self.arp_spoofer.remove(old_host, restore=False)
-        self.arp_spoofer.add(new_host)
+    def _whitelist_remove_handler(self, args) -> None:
+        import ipaddress, re
+        target = args.target
+        mac_re = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
+        if mac_re.match(target):
+            entry = self._make_whitelist_entry("mac", target.lower())
+        else:
+            try:
+                ipaddress.ip_address(target)
+                entry = self._make_whitelist_entry("ip", target)
+            except ValueError:
+                IO.error("invalid whitelist target: '{}'".format(target))
+                return
+        self.runtime.policy_manager.whitelist_remove(entry)
+        IO.ok("whitelist removed: {}".format(target))
 
-        self.host_watcher.remove(old_host)
-        self.host_watcher.add(new_host)
+    def _whitelist_list_handler(self, args) -> None:
+        entries = self.runtime.policy_manager.whitelist_list()
+        if not entries:
+            IO.ok("whitelist is empty")
+            return
+        from terminaltables import SingleTable
+        rows = [[
+            "{}Kind{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}Value{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+        ]]
+        for e in entries:
+            rows.append([e.kind, e.value])
+        table = SingleTable(rows, "Whitelist")
+        IO.print(table.table)
 
-        self.limiter.replace(old_host, new_host)
-        self.bandwidth_monitor.replace(old_host, new_host)
+    def _make_whitelist_entry(self, kind: str, value: str):
+        from evillimiter.networking.policy_store import WhitelistEntry
+        return WhitelistEntry(kind=kind, value=value)
 
-    def _clear_handler(self, args):
-        """
-        Handler for the 'clear' command-line argument
-        Clears the terminal window and re-prints the banner
-        """
+    def _group_handler(self, args) -> None:
+        pass  # subparser handles
+
+    def _group_create_handler(self, args) -> None:
+        try:
+            self.runtime.policy_manager.group_create(args.name)
+            IO.ok("group '{}' created".format(args.name))
+        except Exception as exc:
+            IO.error("group create failed: {}".format(exc))
+
+    def _group_delete_handler(self, args) -> None:
+        try:
+            self.runtime.policy_manager.group_delete(args.name)
+            IO.ok("group '{}' deleted".format(args.name))
+        except Exception as exc:
+            IO.error("group delete failed: {}".format(exc))
+
+    def _group_add_handler(self, args) -> None:
+        ids_str = getattr(args, "ids", None)
+        if not ids_str:
+            IO.error("no IDs specified")
+            return
+        targets = self._resolve_targets(ids_str)
+        if not targets:
+            return
+        macs = [h.mac for h in targets]
+        try:
+            self.runtime.policy_manager.group_add(args.name, macs)
+            IO.ok("added {} to group '{}'".format(len(macs), args.name))
+        except Exception as exc:
+            IO.error("group add failed: {}".format(exc))
+
+    def _group_remove_handler(self, args) -> None:
+        ids_str = getattr(args, "ids", None)
+        if not ids_str:
+            IO.error("no IDs specified")
+            return
+        targets = self._resolve_targets(ids_str)
+        if not targets:
+            return
+        macs = [h.mac for h in targets]
+        try:
+            self.runtime.policy_manager.group_remove(args.name, macs)
+            IO.ok("removed {} from group '{}'".format(len(macs), args.name))
+        except Exception as exc:
+            IO.error("group remove failed: {}".format(exc))
+
+    def _group_list_handler(self, args) -> None:
+        groups = self.runtime.policy_manager.group_list()
+        if not groups:
+            IO.ok("no groups defined")
+            return
+        from terminaltables import SingleTable
+        rows = [[
+            "{}Group{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}Members{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+        ]]
+        for name, macs in groups.items():
+            rows.append([name, ", ".join(macs) if macs else "(empty)"])
+        table = SingleTable(rows, "Groups")
+        IO.print(table.table)
+
+    def _undo_handler(self, args) -> None:
+        try:
+            did_undo = self.runtime.policy_manager.undo()
+            if did_undo:
+                IO.ok("policy change undone")
+            else:
+                IO.ok("nothing to undo")
+        except Exception as exc:
+            IO.error("undo failed: {}".format(exc))
+
+    def _audit_handler(self, args) -> None:
+        limit = getattr(args, "limit", None)
+        limit_val = int(limit) if limit is not None else 50
+        try:
+            entries = self.runtime.policy_manager.audit(limit=limit_val)
+        except Exception as exc:
+            IO.error("audit failed: {}".format(exc))
+            return
+        if not entries:
+            IO.ok("audit log is empty")
+            return
+        from terminaltables import SingleTable
+        rows = [[
+            "{}Time{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}Action{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}Target{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}Policy{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            "{}Result{}".format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+        ]]
+        for e in entries:
+            rows.append([
+                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e.get("ts", 0))),
+                e.get("action", "?"),
+                e.get("target", "?"),
+                e.get("policy", "?"),
+                e.get("result", "?"),
+            ])
+        table = SingleTable(rows, "Audit (last {})".format(limit_val))
+        IO.print(table.table)
+
+    # Tracker IP-change reconcile is owned by the controller (Task 18 E7);
+    # the menu no longer registers its own tracker callback.
+
+    # ------------------------------------------------------------------
+    # Existing handlers (unchanged behaviour)
+    # ------------------------------------------------------------------
+
+    def _clear_handler(self, args) -> None:
         IO.clear()
         IO.print(get_main_banner(self.version))
         self._print_help_reminder()
 
-    def _help_handler(self, args):
-        """
-        Handles 'help' command-line argument
-        Prints help message including commands and usage
-        """
-        spaces = ' ' * 35
+    def _help_handler(self, args) -> None:
+        IO.print(self._help_text())
 
-        IO.print(
-            """
-{y}scan (--range [IP range]){r}{}scans for online hosts on your network.
-{s}required to find the hosts you want to limit.
-{b}{s}e.g.: scan
-{s}      scan --range 192.168.178.1-192.168.178.50
-{s}      scan --range 192.168.178.1/24{r}
-
-{y}hosts (--force){r}{}lists all scanned hosts.
-{s}contains host information, including IDs.
-
-{y}limit [ID1,ID2,...] [rate]{r}{}limits bandwith of host(s) (uload/dload).
-{y}      (--upload) (--download){r}{}{b}e.g.: limit 4 100kbit
-{s}      limit 2,3,4 1gbit --download
-{s}      limit all 200kbit --upload{r}
-
-{y}block [ID1,ID2,...]{r}{}blocks internet access of host(s).
-{y}      (--upload) (--download){r}{}{b}e.g.: block 3,2
-{s}      block all --upload{r}
-
-{y}free [ID1,ID2,...]{r}{}unlimits/unblocks host(s).
-{b}{s}e.g.: free 3
-{s}      free all{r}
-
-{y}add [IP] (--mac [MAC]){r}{}adds custom host to host list.
-{s}mac resolved automatically.
-{b}{s}e.g.: add 192.168.178.24
-{s}      add 192.168.1.50 --mac 1c:fc:bc:2d:a6:37{r}
-
-{y}monitor (--interval [time in ms]){r}{}monitors bandwidth usage of limited host(s).
-{b}{s}e.g.: monitor --interval 600{r}
-
-{y}analyze [ID1,ID2,...]{r}{}analyzes traffic of host(s) without limiting
-{y}        (--duration [time in s]){r}{}to determine who uses how much bandwidth.
-{b}{s}e.g.: analyze 2,3 --duration 120{r}
-
-{y}watch{r}{}detects host reconnects with different IP.
-{y}watch add [ID1,ID2,...]{r}{}adds host to the reconnection watchlist.
-{b}{s}e.g.: watch add 3,4{r}
-{y}watch remove [ID1,ID2,...]{r}{}removes host from the reconnection watchlist.
-{b}{s}e.g.: watch remove all{r}
-{y}watch set [attr] [value]{r}{}changes reconnect watch settings.
-{b}{s}e.g.: watch set interval 120{r}
-
-{y}clear{r}{}clears the terminal window.
-
-{y}quit{r}{}quits the application.
-            """.format(
-                    spaces[len('scan (--range [IP range])'):],
-                    spaces[len('hosts (--force)'):],
-                    spaces[len('limit [ID1,ID2,...] [rate]'):],
-                    spaces[len('      (--upload) (--download)'):],
-                    spaces[len('block [ID1,ID2,...]'):],
-                    spaces[len('      (--upload) (--download)'):],
-                    spaces[len('free [ID1,ID2,...]'):],
-                    spaces[len('add [IP] (--mac [MAC])'):],
-                    spaces[len('monitor (--interval [time in ms])'):],
-                    spaces[len('analyze [ID1,ID2,...]'):],
-                    spaces[len('        (--duration [time in s])'):],
-                    spaces[len('watch'):],
-                    spaces[len('watch add [ID1,ID2,...]'):],
-                    spaces[len('watch remove [ID1,ID2,...]'):],
-                    spaces[len('watch set [attr] [value]'):],
-                    spaces[len('clear'):],
-                    spaces[len('quit'):],
-                    y=IO.Fore.LIGHTYELLOW_EX, r=IO.Style.RESET_ALL, b=IO.Style.BRIGHT,
-                    s=spaces
-                )
-        )
-
-    def _quit_handler(self, args):
+    def _quit_handler(self, args) -> None:
         self.interrupt_handler(False)
         self.stop()
 
-    def _get_host_id(self, host, lock=True):
-        ret = None
+    def interrupt_handler(self, ctrl_c: bool = True) -> None:
+        if ctrl_c:
+            IO.spacer()
+        IO.ok("cleaning up... stand by...")
+        self._shutdown_runtime()
 
-        if lock:
-            self.hosts_lock.acquire()
+    def _shutdown_runtime(self) -> None:
+        with self._shutdown_lock:
+            if self.runtime is not None and not getattr(self.runtime, "_shut_down", False):
+                try:
+                    self.runtime.shutdown()
+                except Exception:
+                    pass
 
-        for i, host_ in enumerate(self.hosts):
-            if host_ == host:
-                ret = i
-                break
-        
-        if lock:
-            self.hosts_lock.release()
+    def _print_help_reminder(self) -> None:
+        IO.print(
+            "type {Y}help{R} or {Y}?{R} to show command information.".format(
+                Y=IO.Fore.LIGHTYELLOW_EX, R=IO.Style.RESET_ALL
+            )
+        )
 
-        return ret
+    def _help_text(self) -> str:
+        return """
+{y}scan [--range RANGE] [--profile PROFILE] [--stealth] [--passive] [--no-fingerprint]
+        [--no-ipv6] [--duration SEC] [--max-hosts N] [--no-background] [--json]{r}
+    Scans for hosts and merges results into the registry.
+    --stealth = --profile stealth, --passive = --profile passive.
+    Conflicting profile flags error.
 
-    def _print_help_reminder(self):
-        IO.print('type {Y}help{R} or {Y}?{R} to show command information.'.format(Y=IO.Fore.LIGHTYELLOW_EX, R=IO.Style.RESET_ALL))
+{y}hosts [--force] [--json]{r}
+    Lists current registry hosts with policy state.
 
-    def _get_hosts_by_ids(self, ids_string):
-        if ids_string == 'all':
-            with self.hosts_lock:
-                return self.hosts.copy()
+{y}limit ID|@GROUP RATE [--upload|--download] [--duration DUR] [--persist]
+       [--profile shape|stealth] [--quota SIZE] [--schedule SPEC]{r}
+    Limits bandwidth for target host(s).
 
-        ids = ids_string.split(',')
-        hosts = set()
+{y}block ID|@GROUP [--upload|--download] [--duration DUR] [--persist] [--schedule SPEC]{r}
+    Blocks internet access for target host(s).
 
-        with self.hosts_lock:
-            for id_ in ids:
-                is_mac = netutils.validate_mac_address(id_)
-                is_ip = netutils.validate_ip_address(id_)
-                is_id_ = id_.isdigit()
+{y}free ID|@GROUP [--upload|--download]{r}
+    Removes policy from target host(s).
 
-                if not is_mac and not is_ip and not is_id_:
-                    IO.error('invalid identifier(s): \'{}\'.'.format(ids_string))
-                    return
+{y}add IP [--mac MAC] [--name NAME]{r}
+    Manually adds a host to the registry.
 
-                if is_mac or is_ip:
-                    found = False
-                    for host in self.hosts:
-                        if host.mac == id_.lower() or host.ip == id_:
-                            found = True
-                            hosts.add(host)
-                            break
-                    if not found:
-                        IO.error('no host matching {}{}{}.'.format(IO.Fore.LIGHTYELLOW_EX, id_, IO.Style.RESET_ALL))
-                        return
-                else:
-                    id_ = int(id_)
-                    if len(self.hosts) == 0 or id_ not in range(len(self.hosts)):
-                        IO.error('no host with id {}{}{}.'.format(IO.Fore.LIGHTYELLOW_EX, id_, IO.Style.RESET_ALL))
-                        return
-                    hosts.add(self.hosts[id_])
+{y}monitor [--interval MS]{r}
+    Shows live bandwidth for monitored hosts.
 
-        return hosts
+{y}analyze ID [--duration SEC]{r}
+    Analyzes bandwidth usage over a time window.
 
-    def _parse_direction_args(self, args):
-        direction = Direction.NONE
+{y}watch [--add|--remove ID]{r}
+    Manage the reconnection watchlist.
 
-        if args.upload:
-            direction |= Direction.OUTGOING
-        if args.download:
-            direction |= Direction.INCOMING
+{y}monopoly on [--exclude IDs] | monopoly off{r}
+    Block all non-excluded hosts.
 
-        return Direction.BOTH if direction == Direction.NONE else direction
+{y}whitelist add|remove MAC|IP | whitelist list{r}
+    Manage the protected whitelist (persisted).
 
-    def _parse_iprange(self, range):
-        try:
-            if '-' in range:
-                return list(netaddr.iter_iprange(*range.split('-')))
-            else:
-                return list(netaddr.IPNetwork(range))
-        except netaddr.core.AddrFormatError:
-            return
+{y}group create|delete|add|remove|list NAME [IDs]{r}
+    Manage host groups (persisted).
 
-    def _free_host(self, host):
-        """
-        Stops ARP spoofing and unlimits host
-        """
-        if host.spoofed:
-            self.arp_spoofer.remove(host)
-            self.limiter.unlimit(host, Direction.BOTH)
-            self.bandwidth_monitor.remove(host)
-            self.host_watcher.remove(host)
+{y}undo{r}
+    Undo the last policy change.
+
+{y}audit [--limit N]{r}
+    Show the audit log.
+
+{y}clear{r}{}{y}help / ?{r}{}{y}quit / exit{r}
+""".format(
+            y=IO.Fore.LIGHTYELLOW_EX,
+            r=IO.Style.RESET_ALL,
+            **{"{}": " " * 4}
+        )
+
+    # ------------------------------------------------------------------
+    # Preflight
+    # ------------------------------------------------------------------
+
+    def _run_preflight(self) -> bool:
+        """Run preflight checks; return True if ok, False otherwise."""
+        if self.runtime is None:
+            IO.error("network runtime unavailable")
+            return False
+        report = self.runtime.preflight()
+        if not report.ok:
+            for msg in report.messages:
+                IO.warning(msg)
+            IO.error(
+                "preflight failed: missing tools: {}".format(
+                    ", ".join(report.missing_tools)
+                )
+            )
+            return False
+        return True
+
+    def start(self) -> None:
+        """Start the menu input loop after runtime startup."""
+        if self.runtime is not None:
+            self._run_preflight()
+            self.runtime.start()
+        self._print_help_reminder()
+        super().start()
